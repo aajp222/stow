@@ -102,6 +102,18 @@ final class CardWatcher {
         }
     }
 
+    /// Where a card is mounted now, if it's plugged in: it may have been taken out and
+    /// put back since.
+    func url(of card: OffloadSource) -> URL? {
+        cards.first { isSameCard($0, card) }?.url
+    }
+
+    /// By the disk's own ID, or by where it's mounted for the few without one.
+    func isSameCard(_ a: OffloadSource, _ b: OffloadSource) -> Bool {
+        guard a.isCard, b.isCard else { return false }
+        return a.volumeID == b.volumeID && (a.volumeID != nil || a.url == b.url)
+    }
+
     private static func isSame(_ volume: URL, _ card: OffloadSource) -> Bool {
         let id = (try? volume.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
         return volume.path == card.url.path && id == card.volumeID

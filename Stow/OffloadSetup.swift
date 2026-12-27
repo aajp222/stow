@@ -56,13 +56,15 @@ final class GlassCardPanel: NSPanel {
 }
 
 /// The project panel: names the client and the shoot, shows where everything will go,
-/// and makes the folders.
+/// makes the folders and starts the copy.
 final class OffloadSetupController {
     private let settings: AppSettings
     private let panel = GlassCardPanel(width: OffloadSetupView.width, takesKeyboard: true)
     private var model: OffloadSetupModel?
 
     var source: OffloadSource? { model?.source }
+    var onReady: (OffloadJob) -> Void = { _ in }
+    var isBusy: () -> Bool = { false }
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -77,6 +79,11 @@ final class OffloadSetupController {
         }
         let model = OffloadSetupModel(source: source, inventory: inventory, settings: settings)
         self.model = model
+        model.isBusy = { [weak self] in self?.isBusy() ?? false }
+        model.onReady = { [weak self] job in
+            self?.close()
+            self?.onReady(job)
+        }
         panel.present(OffloadSetupView(
             model: model,
             settings: settings,
@@ -106,8 +113,12 @@ final class OffloadSetupModel {
     }
     private(set) var shootDate: ShootDate?
     private(set) var isCreating = false
-    private(set) var createdFolder: URL?
     private(set) var failure: String?
+
+    /// The folders are made: start copying into them.
+    @ObservationIgnored var onReady: (OffloadJob) -> Void = { _ in }
+    /// Another card is still being copied.
+    @ObservationIgnored var isBusy: () -> Bool = { false }
 
     @ObservationIgnored private var hasChosenDate = false
 
@@ -137,8 +148,23 @@ final class OffloadSetupModel {
     private var trimmedClient: String { FolderTemplate.safeName(client) }
     private var trimmedProject: String { FolderTemplate.safeName(project) }
 
+    /// Only what the folder template has a place for is asked for.
+    var needsClient: Bool { settings.folderTemplate.usesClient }
+    var needsProject: Bool { settings.folderTemplate.usesProject }
+
+    private var hasNames: Bool {
+        (!needsClient || !trimmedClient.isEmpty) && (!needsProject || !trimmedProject.isEmpty)
+    }
+
     var projectPath: [String] {
         settings.folderTemplate.projectPath(client: trimmedClient, project: trimmedProject, date: date)
+    }
+
+    private func layout(client: String, project: String) -> OffloadLayout {
+        OffloadLayout(
+            subfolders: settings.folderTemplate.subfolderPaths(client: client, project: project, date: date),
+            sortByType: settings.sortOffloadByType
+        )
     }
 
     /// The preview, with stand-ins for what hasn't been typed yet.
@@ -149,7 +175,7 @@ final class OffloadSetupModel {
         return FolderTreeLine.lines(
             destination: destination?.name ?? "Destination",
             project: template.projectPath(client: client, project: project, date: date),
-            subfolders: template.subfolderPaths(client: client, project: project, date: date)
+            subfolders: layout(client: client, project: project).allFolders(for: Set(inventory.files.map(\.kind)))
         )
     }
 
@@ -169,6 +195,9 @@ final class OffloadSetupModel {
     /// field to fill in.
     func problem(destination: OffloadDestination?) -> String? {
         if let failure { return failure }
+        if isBusy() {
+            return "Stow is still copying another card. This one can start when that's done."
+        }
         if let problem = settings.folderTemplate.problem {
             return "The folder template in Settings needs fixing. \(problem)"
         }
@@ -188,13 +217,13 @@ final class OffloadSetupModel {
     }
 
     func canCreate(destination: OffloadDestination?) -> Bool {
-        destination != nil && !isCreating && !trimmedClient.isEmpty && !trimmedProject.isEmpty
+        destination != nil && !isCreating && hasNames
             && problem(destination: destination) == nil
     }
 
     /// The same client and shoot offloaded before, or a folder made by hand.
     func alreadyExists(destination: OffloadDestination?) -> Bool {
-        guard let destination, !trimmedClient.isEmpty, !trimmedProject.isEmpty else { return false }
+        guard let destination, hasNames else { return false }
         let folder = projectPath.reduce(destination.url) { $0.appending(path: $1) }
         return ProjectFolders.isFolder(folder) == true
     }
@@ -232,11 +261,18 @@ final class OffloadSetupModel {
         guard let destination, canCreate(destination: destination) else { return }
         isCreating = true
         let path = projectPath
-        let subfolders = settings.folderTemplate.subfolderPaths(client: trimmedClient, project: trimmedProject, date: date)
+        let layout = layout(client: trimmedClient, project: trimmedProject)
         Task {
             do {
-                createdFolder = try await ProjectFolders.create(in: destination.url, project: path, subfolders: subfolders)
+                let folder = try await ProjectFolders.create(in: destination.url, project: path, subfolders: layout.subfolders)
                 settings.rememberClient(client)
+                onReady(OffloadJob(
+                    source: source,
+                    files: inventory.files,
+                    projectFolder: folder,
+                    destinationName: destination.name,
+                    layout: layout
+                ))
             } catch {
                 failure = error.localizedDescription
             }
@@ -262,11 +298,7 @@ struct OffloadSetupView: View {
         let destination = model.destination
         VStack(alignment: .leading, spacing: 12) {
             header
-            if let folder = model.createdFolder {
-                created(folder)
-            } else {
-                form(destination)
-            }
+            form(destination)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -274,7 +306,7 @@ struct OffloadSetupView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGSize.self, of: \.size) { _ in onResize() }
         .onExitCommand(perform: onClose)
-        .onAppear { focus = .client }
+        .onAppear { focus = model.needsClient ? .client : .project }
         .onChange(of: [model.client, model.project]) { model.clearFailure() }
     }
 
@@ -310,27 +342,29 @@ struct OffloadSetupView: View {
         return cameras.isEmpty ? "Offload \(thing)" : "Offload \(cameras) \(thing)"
     }
 
-    // MARK: - Before
-
     @ViewBuilder
     private func form(_ destination: OffloadDestination?) -> some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 8) {
-            GridRow {
-                label("Client")
-                VStack(alignment: .leading, spacing: 5) {
-                    TextField("Client", text: $model.client, prompt: Text("WPI Athletics"))
-                        .focused($focus, equals: .client)
-                        .onSubmit { focus = .project }
-                    if !model.clientSuggestions.isEmpty {
-                        suggestions
+            if model.needsClient {
+                GridRow {
+                    label("Client")
+                    VStack(alignment: .leading, spacing: 5) {
+                        TextField("Client", text: $model.client, prompt: Text("WPI Athletics"))
+                            .focused($focus, equals: .client)
+                            .onSubmit { focus = .project }
+                        if !model.clientSuggestions.isEmpty {
+                            suggestions
+                        }
                     }
                 }
             }
-            GridRow {
-                label("Shoot")
-                TextField("Shoot", text: $model.project, prompt: Text("Football vs RPI"))
-                    .focused($focus, equals: .project)
-                    .onSubmit { model.create() }
+            if model.needsProject {
+                GridRow {
+                    label("Shoot")
+                    TextField("Shoot", text: $model.project, prompt: Text("Football vs RPI"))
+                        .focused($focus, equals: .project)
+                        .onSubmit { model.create() }
+                }
             }
             GridRow {
                 label("Date")
@@ -373,16 +407,18 @@ struct OffloadSetupView: View {
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
         } else if model.alreadyExists(destination: destination) {
-            Label("This project folder already exists. Stow will use it and leave what's in it alone.", systemImage: "info.circle")
+            Label("This project folder already exists. Stow will add to it and leave what's in it alone.", systemImage: "info.circle")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
 
         HStack {
+            FolderStyleMenu(settings: settings)
+                .fixedSize()
             Spacer()
             Button("Cancel", action: onClose)
-            Button("Create Folders") { model.create() }
+            Button("Create and Copy") { model.create() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canCreate(destination: destination))
         }
@@ -417,43 +453,10 @@ struct OffloadSetupView: View {
     }
 
     private func tree(_ destination: OffloadDestination?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(Array(model.treeLines(destination: destination).enumerated()), id: \.offset) { _, line in
-                HStack(spacing: 5) {
-                    Image(systemName: line.depth == 0 ? "externaldrive.fill" : "folder.fill")
-                        .foregroundStyle(line.depth == 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
-                    Text(line.name)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .font(.caption)
-                .padding(.leading, CGFloat(line.depth) * 14)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        FolderTreeView(lines: model.treeLines(destination: destination))
         .padding(10)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Folders to create")
-    }
-
-    // MARK: - After
-
-    @ViewBuilder
-    private func created(_ folder: URL) -> some View {
-        Label("Folders ready in “\(folder.lastPathComponent)”", systemImage: "folder.fill.badge.plus")
-            .fixedSize(horizontal: false, vertical: true)
-        Label("None copied yet.\(model.source.isCard ? " Don't format." : "")", systemImage: "exclamationmark.triangle.fill")
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.orange)
-        HStack {
-            Spacer()
-            Button("Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([folder])
-            }
-            Button("Done", action: onClose)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-        }
     }
 }

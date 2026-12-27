@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let cardWatcher = CardWatcher()
     private lazy var cardNotice = CardNoticePanel()
     private lazy var offloadSetup = OffloadSetupController(settings: settings)
+    private let offload = OffloadController()
     private var autosave: ShelfAutosave?
     private var hotKey: HotKey?
 
@@ -45,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var resetPositionItem: NSMenuItem?
     private var updateAvailableItem: NSMenuItem?
     private var offloadCardItem: NSMenuItem?
+    private var offloadStatusItem: NSMenuItem?
 
     /// True when the app is only hosting the unit tests (StowTests), which exercise
     /// the pieces directly: then the menu bar item, shelf and watchers stay off.
@@ -97,6 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         cardNotice.onOffload = { [weak self] source in self?.startOffload(source) }
+        offloadSetup.isBusy = { [weak self] in self?.offload.isCopying ?? false }
+        offloadSetup.onReady = { [weak self] job in self?.offload.start(job) }
+        offload.findCard = { [weak self] card in self?.cardWatcher.url(of: card) }
+        offload.makeProgress = { [weak self] in
+            if let bubble = self?.shelf.makeCaptionedBubble() { return bubble }
+            return VideoProgressPanel()
+        }
         cardWatcher.start()
 
         // The keyboard shortcut (⌃⌥S unless you pick another in Settings) shows or
@@ -124,6 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if urls.contains(where: { $0.scheme == "stow" }) {
             shareInbox.importPending()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        offload.confirmQuit() ? .terminateNow : .terminateCancel
     }
 
     /// Puts things on the shelf that didn't arrive by a drop, and shows it.
@@ -183,6 +196,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let clear = makeItem("Clear Shelf", action: #selector(clearShelf))
         menu.addItem(clear)
         menu.addItem(.separator())
+        // Shown only while there's an offload to look at.
+        let offloadStatus = makeItem("", action: #selector(showOffloadStatus))
+        offloadStatus.isHidden = true
+        menu.addItem(offloadStatus)
         let offloadCard = makeItem("Offload Card…", action: #selector(offloadCard))
         menu.addItem(offloadCard)
         menu.addItem(makeItem("Offload from Folder…", action: #selector(offloadFromFolder)))
@@ -205,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         resetPositionItem = resetPosition
         updateAvailableItem = updateAvailable
         offloadCardItem = offloadCard
+        offloadStatusItem = offloadStatus
         observeStatusItem()
     }
 
@@ -235,6 +253,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: "Stow, \(count) items on the shelf"
         }
         button.setAccessibilityLabel(label)
+        showOffload(on: button)
+    }
+
+    /// While a card is being copied, the icon shows how far it's got; if the copy needs
+    /// you, it shows that until it's sorted out.
+    private func showOffload(on button: NSStatusBarButton) {
+        guard let job = offload.job, !job.isComplete else { return }
+        let isCopying = job.state == .copying
+        button.image = NSImage(systemSymbolName: isCopying ? "tray.and.arrow.down.fill" : "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        button.title = isCopying ? "\(job.percent)%" : ""
+        button.imagePosition = isCopying ? .imageLeading : .imageOnly
+        button.setAccessibilityLabel(isCopying ? "Stow, copying a card, \(job.percent) percent" : "Stow, a card isn't finished copying")
     }
 
     // MARK: - Camera cards
@@ -256,6 +286,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Opens the project panel once the files have been counted. Until then, or if
     /// there's nothing to offload, the notice says so.
     private func startOffload(_ source: OffloadSource) {
+        // This card's copy is under way or unfinished: that's what to show.
+        if let job = offload.job, !job.isComplete, job.source === source || cardWatcher.isSameCard(job.source, source) {
+            cardNotice.close()
+            offload.showStatus()
+            return
+        }
         if case .ready(let inventory) = source.state, !inventory.files.isEmpty {
             cardNotice.close()
             offloadSetup.show(source, inventory)
@@ -326,6 +362,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateChecker.checkIfDue()
         resetPositionItem?.isEnabled = shelf.hasCustomPlacement
         updateOffloadCardItem()
+        offloadStatusItem?.title = offload.menuTitle ?? ""
+        offloadStatusItem?.isHidden = offload.menuTitle == nil
     }
 
     // MARK: - Actions
@@ -346,6 +384,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func offloadCard(_ sender: NSMenuItem) {
         guard let card = sender.representedObject as? OffloadSource else { return }
         startOffload(card)
+    }
+
+    @objc private func showOffloadStatus() {
+        offload.showStatus()
     }
 
     /// For anything Stow doesn't recognise as a card: pick the folder yourself.

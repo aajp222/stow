@@ -127,7 +127,7 @@ final class ScreenshotWatcher {
 
     /// Your real home folder. Inside the sandbox, NSHomeDirectory() is Stow's
     /// container, but an Open panel can still start in the real one.
-    static var realHomeFolder: URL {
+    nonisolated static var realHomeFolder: URL {
         if let entry = getpwuid(getuid()), let home = entry.pointee.pw_dir {
             return URL(filePath: String(cString: home), directoryHint: .isDirectory)
         }

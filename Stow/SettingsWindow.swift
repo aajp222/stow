@@ -166,22 +166,27 @@ struct SettingsView: View {
                         }
                     }
                 }
+                Toggle("Sort RAW, JPEG and video into their own folders", isOn: $settings.sortOffloadByType)
+                LabeledContent("Folder style") {
+                    FolderStyleMenu(settings: settings)
+                        .fixedSize()
+                }
                 TextField("Project folder", text: $settings.folderTemplate.project)
                 TextField("Folders inside", text: $settings.folderTemplate.subfolders)
                 if let problem = settings.folderTemplate.problem {
                     Text(problem)
                         .foregroundStyle(.red)
                 }
-                if settings.folderTemplate != .standard {
-                    Button("Use the Standard Folders") {
-                        settings.folderTemplate = .standard
-                    }
-                    .buttonStyle(.link)
+                LabeledContent("Example") {
+                    Text(folderExample)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
                 }
             } header: {
                 Text("Offload")
             } footer: {
-                Text("Stow recognises cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way.\n\nIn the folder names, {year}, {client}, {date} and {project} are filled in for each shoot. Use / for a folder in a folder, and commas between the folders inside.")
+                Text("Stow recognises cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way.\n\nAlready have your own system? Choose Folder Style → Match a Shoot I Already Have…, and Stow copies how it's organised.\n\nIn the folder names, {year}, {month}, {day}, {date}, {client} and {project} are filled in for each shoot. {date:yyyy-MM-dd} writes the date your way. Use / for a folder in a folder, and commas between the folders inside.")
             }
 
             Section {
@@ -215,6 +220,11 @@ struct SettingsView: View {
         .formStyle(.grouped)
         // The form scrolls if the screen is too short for all of it.
         .frame(width: 460, height: 640)
+    }
+
+    private var folderExample: String {
+        settings.folderTemplate.projectPath(client: "WPI Athletics", project: "Football vs RPI", date: Date())
+            .joined(separator: " › ")
     }
 
     private var offloadDestinationName: String {

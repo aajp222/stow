@@ -61,6 +61,7 @@ final class AppSettings {
         static let offloadProjectTemplate = "OffloadProjectTemplate"
         static let offloadSubfolders = "OffloadSubfolders"
         static let recentClients = "RecentClients"
+        static let sortOffloadByType = "SortOffloadByType"
         static let checkForUpdates = "CheckForUpdates"
         static let lastUpdateCheck = "LastUpdateCheck"
         static let hasSeenWelcome = "HasSeenWelcome"
@@ -84,6 +85,7 @@ final class AppSettings {
             Key.stowScreenshots: false,
             Key.keepClipboardHistory: false,
             Key.promptOnCardInsert: true,
+            Key.sortOffloadByType: true,
             Key.checkForUpdates: true,
             Key.hasSeenWelcome: false,
         ])
@@ -257,6 +259,19 @@ final class AppSettings {
             withMutation(keyPath: \.folderTemplate) {
                 defaults.set(newValue.project, forKey: Key.offloadProjectTemplate)
                 defaults.set(newValue.subfolders, forKey: Key.offloadSubfolders)
+            }
+        }
+    }
+
+    /// Put RAW, JPEG and video files in folders of their own.
+    var sortOffloadByType: Bool {
+        get {
+            access(keyPath: \.sortOffloadByType)
+            return defaults.bool(forKey: Key.sortOffloadByType)
+        }
+        set {
+            withMutation(keyPath: \.sortOffloadByType) {
+                defaults.set(newValue, forKey: Key.sortOffloadByType)
             }
         }
     }

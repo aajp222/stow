@@ -691,6 +691,16 @@ final class ShelfViewController: NSViewController {
         NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
     }
 
+    /// A progress bubble for this shelf with a few words beside it.
+    func makeCaptionedBubble() -> ShelfProgressBubble? {
+        ShelfProgressBubble(
+            shelfWindow: view.window,
+            showsCaption: true,
+            rowScreenFrame: { [weak self] id in self?.screenFrame(ofRowContaining: id) },
+            setHiddenItems: { [weak self] ids in self?.setHiddenItems(ids) }
+        )
+    }
+
     /// Where the row holding item `id` is on screen, scrolled into view first. Nil if
     /// it isn't shown (filtered out, or inside a closed stack's row it is: then the
     /// stack's row).

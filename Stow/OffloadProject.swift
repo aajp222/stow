@@ -14,19 +14,78 @@ nonisolated struct FolderTemplate: Equatable, Sendable {
         subfolders: "Photo/RAW, Photo/Selects, Photo/Exports"
     )
 
-    static let tokens = ["year", "client", "date", "project"]
+    /// Common ways photographers organise shoots, to start from.
+    static let presets: [(name: String, template: FolderTemplate)] = [
+        ("Year, Client, Shoot", standard),
+        ("Year, Shoot", FolderTemplate(project: "{year}/{date:yyyy-MM-dd} {project}", subfolders: "RAW, Selects, Exports")),
+        ("Year, Month, Shoot", FolderTemplate(project: "{year}/{month}/{date:yyyy-MM-dd} {project}", subfolders: "RAW, Selects, Exports")),
+        ("Client, Shoot", FolderTemplate(project: "{client}/{date:yyyy-MM-dd} {project}", subfolders: "RAW, Selects, Exports")),
+    ]
+
+    static let tokens = ["year", "month", "day", "client", "date", "project"]
+    /// How {date} is written when it doesn't say, as in 2027.01.20.
+    static let standardDateFormat = "yyyy.MM.dd"
+
+    /// Whether there's any point asking for these.
+    var usesClient: Bool { (project + subfolders).contains("{client}") }
+    var usesProject: Bool { (project + subfolders).contains("{project}") }
 
     /// What's wrong with the template, in plain words, or nil if it can be used.
     var problem: String? {
         for text in [project, subfolders] {
-            for match in text.matches(of: /\{([^{}]*)\}/) where !Self.tokens.contains(String(match.1)) {
-                return "Stow doesn't know {\(match.1)}. Use {year}, {client}, {date} and {project}."
+            for match in text.matches(of: /\{([^{}]*)\}/) {
+                let token = String(match.1)
+                if token.hasPrefix("date:") {
+                    let format = String(token.dropFirst(5))
+                    let pieces = Self.datePieces(of: format)
+                    let known = ["yyyy", "yy", "MMMM", "MMM", "MM", "dd"]
+                    let letters = pieces.filter { $0.contains(where: \.isLetter) }
+                    if letters.isEmpty || !letters.allSatisfy(known.contains) {
+                        return "Stow can't write a date as “\(format)”. Use yyyy, MM (or MMM, MMMM) and dd, as in {date:yyyy-MM-dd}."
+                    }
+                } else if !Self.tokens.contains(token) {
+                    return "Stow doesn't know {\(token)}. Use {year}, {month}, {day}, {date}, {client} and {project}."
+                }
             }
         }
-        if !project.contains("{project}") {
-            return "The project folder needs {project} in it, so each shoot gets a folder of its own."
+        if !project.contains("{project}"), !project.contains("{date") {
+            return "The project folder needs {project} or {date} in it, so each shoot gets a folder of its own."
         }
         return nil
+    }
+
+    static var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = .current
+        return calendar
+    }
+
+    /// Splits "yyyy-MMdd" into "yyyy", "-", "MM", "dd": runs of the same letter, and
+    /// everything else one character at a time.
+    static func datePieces(of format: String) -> [String] {
+        format.reduce(into: []) { pieces, character in
+            if character.isLetter, pieces.last?.last == character {
+                pieces[pieces.count - 1].append(character)
+            } else {
+                pieces.append(String(character))
+            }
+        }
+    }
+
+    private static func write(_ date: Date, as format: String) -> String {
+        let day = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = day.year ?? 0, month = day.month ?? 1
+        return datePieces(of: format).map { piece in
+            switch piece {
+            case "yyyy": String(format: "%04d", year)
+            case "yy": String(format: "%02d", year % 100)
+            case "MMMM": calendar.monthSymbols[month - 1]
+            case "MMM": calendar.shortMonthSymbols[month - 1]
+            case "MM": String(format: "%02d", month)
+            case "dd": String(format: "%02d", day.day ?? 1)
+            default: piece
+            }
+        }.joined()
     }
 
     /// The project folder as a list of folder names, outermost first.
@@ -42,11 +101,11 @@ nonisolated struct FolderTemplate: Equatable, Sendable {
     }
 
     private func fill(_ template: String, client: String, project: String, date: Date) -> [String] {
-        let day = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: date)
-        let year = String(format: "%04d", day.year ?? 0)
         let values = [
-            "year": year,
-            "date": String(format: "%@.%02d.%02d", year, day.month ?? 0, day.day ?? 0),
+            "year": Self.write(date, as: "yyyy"),
+            "month": Self.write(date, as: "MM"),
+            "day": Self.write(date, as: "dd"),
+            "date": Self.write(date, as: Self.standardDateFormat),
             "client": client,
             "project": project,
         ]
@@ -54,7 +113,9 @@ nonisolated struct FolderTemplate: Equatable, Sendable {
         // replace in one pass, so a name containing "{date}" stays as typed.
         return template.split(separator: "/").compactMap { part in
             let filled = String(part).replacing(/\{([^{}]*)\}/) { match in
-                values[String(match.1)] ?? String(match.0)
+                let token = String(match.1)
+                if token.hasPrefix("date:") { return Self.write(date, as: String(token.dropFirst(5))) }
+                return values[token] ?? String(match.0)
             }
             let name = Self.safeName(filled)
             return name.isEmpty ? nil : name
