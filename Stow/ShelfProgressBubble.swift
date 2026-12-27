@@ -15,10 +15,13 @@ protocol JobProgress: AnyObject {
     func close()
     /// A picture of what's being downloaded, once it's known.
     func showThumbnail(at url: URL)
+    /// A few short lines to show with the progress, such as "143 of 512 files".
+    func showDetail(_ lines: [String])
 }
 
 extension JobProgress {
     func showThumbnail(at url: URL) {}
+    func showDetail(_ lines: [String]) {}
 }
 
 extension VideoProgressPanel: JobProgress {
@@ -54,10 +57,15 @@ final class ShelfProgressBubble: JobProgress {
     static let floatingSize: CGFloat = 62
     /// The swell on the shelf's edge that the bubble rises out of and sinks into.
     private static let neckSize = CGSize(width: 64, height: 22)
+    /// Room for the caption beyond the bubble, when there is one.
+    private static let captionRoom: CGFloat = 74
+    /// The bubbles on screen, so a second one can float on the shelf's other side.
+    private static var onScreen: [ShelfProgressBubble] = []
 
     /// Nil when the shelf isn't on screen (then the job uses the floating card).
     init?(
         shelfWindow: NSWindow?,
+        showsCaption: Bool = false,
         rowScreenFrame: @escaping (ShelfItem.ID) -> NSRect?,
         setHiddenItems: @escaping (Set<ShelfItem.ID>) -> Void
     ) {
@@ -65,6 +73,7 @@ final class ShelfProgressBubble: JobProgress {
         self.shelfWindow = shelfWindow
         self.rowScreenFrame = rowScreenFrame
         self.setHiddenItems = setHiddenItems
+        model.showsCaption = showsCaption
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isFloatingPanel = true
         panel.level = shelfWindow.level
@@ -103,11 +112,16 @@ final class ShelfProgressBubble: JobProgress {
     private func layOut(including extra: NSRect? = nil) {
         guard let shelf = shelfWindow?.frame, let screen = shelfWindow?.screen else { return }
         let visible = screen.visibleFrame
-        let needed = Self.rise + Self.floatingSize / 2 + 12
+        let captionRoom = model.showsCaption ? Self.captionRoom : 0
+        let needed = Self.rise + Self.floatingSize / 2 + 12 + captionRoom
         let roomAbove = visible.maxY - shelf.maxY
         let roomBelow = shelf.minY - visible.minY
         model.isAbove = roomAbove >= needed || roomAbove >= roomBelow
-        let reach = Self.rise + Self.floatingSize
+        // The bubble that was here first keeps its side.
+        if let first = Self.onScreen.first, first !== self, first.shelfWindow === shelfWindow {
+            model.isAbove = !first.model.isAbove
+        }
+        let reach = Self.rise + Self.floatingSize + captionRoom
         var frame = NSRect(x: shelf.midX - 90, y: shelf.minY - reach, width: 180, height: shelf.height + 2 * reach)
         if let extra {
             frame = frame.union(extra.insetBy(dx: -24, dy: -24))
@@ -136,6 +150,7 @@ final class ShelfProgressBubble: JobProgress {
 
     func show(onCancel: @escaping () -> Void) {
         model.onCancel = onCancel
+        Self.onScreen.append(self)
         shelfWindow?.addChildWindow(panel, ordered: .above)
         panel.orderFront(nil)
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
@@ -189,6 +204,10 @@ final class ShelfProgressBubble: JobProgress {
 
     func update(progress: Double) {
         model.fraction = progress
+    }
+
+    func showDetail(_ lines: [String]) {
+        model.caption = lines
     }
 
     func finish(revealing insert: @escaping () -> [ShelfItem.ID]) async {
@@ -370,6 +389,7 @@ final class ShelfProgressBubble: JobProgress {
     private func remove() {
         guard !isClosed else { return }
         isClosed = true
+        Self.onScreen.removeAll { $0 === self }
         mouseTimer?.invalidate()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
@@ -398,6 +418,9 @@ final class ShelfBubbleModel {
     var isHovering = false
 
     var image: NSImage?
+    /// Lines of text beyond the bubble, for jobs that have more to say than a ring can.
+    var showsCaption = false
+    var caption: [String] = []
     var verb = ""
     var name = ""
     var index = 0
@@ -453,14 +476,36 @@ struct ShelfBubbleView: View {
                         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner, style: .continuous))
                         .position(x: center.x, y: center.y + bob)
                         .opacity(model.bubbleOpacity)
+                    if model.showsCaption, !model.caption.isEmpty {
+                        caption
+                            .position(x: center.x, y: center.y + (model.isAbove ? -1 : 1) * (model.caption.count > 3 ? 71 : 64))
+                            .opacity(model.isFloating && !model.isFinished ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.25), value: model.isFloating)
+                    }
                 }
                 .frame(width: model.windowFrame.width, height: model.windowFrame.height, alignment: .topLeading)
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(model.verb) \(model.name)")
-        .accessibilityValue("\(Int(model.overallFraction * 100)) percent")
+        .accessibilityValue((["\(Int(model.overallFraction * 100)) percent"] + model.caption).joined(separator: ", "))
         .accessibilityAction(named: "Cancel") { model.onCancel() }
+    }
+
+    private var caption: some View {
+        VStack(spacing: 1) {
+            ForEach(Array(model.caption.enumerated()), id: \.offset) { index, line in
+                Text(line)
+                    .font(.system(size: 10, weight: index == 0 ? .semibold : .regular))
+                    .foregroundStyle(index == 0 ? .primary : .secondary)
+            }
+        }
+        .monospacedDigit()
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func bubble(size: CGSize, corner: CGFloat) -> some View {
@@ -534,6 +579,7 @@ struct ShelfBubbleView: View {
         case "Getting", "Downloading": "arrow.down"
         case "Making GIF": "photo.stack"
         case "Trimming": "scissors"
+        case "Copying": "sdcard.fill"
         default: "arrow.triangle.2.circlepath"
         }
     }

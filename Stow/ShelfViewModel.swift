@@ -98,6 +98,15 @@ final class ShelfViewModel {
         items += newItems
     }
 
+    /// Adds files or folders as one stack with a name. A single one stays loose.
+    func addStack(_ urls: [URL], named name: String) {
+        let stackID = urls.count >= 2 ? UUID() : nil
+        addFiles(urls, stackID: stackID)
+        if let stackID {
+            renameStack(stackID, to: name)
+        }
+    }
+
     /// Receives dropped file promises.
     ///
     /// A file promise is a drag that says "I'll create this file wherever you want

@@ -70,5 +70,6 @@ final class ClipboardWatcher {
         let incoming = PasteboardContents.read(from: pasteboard)
         guard !incoming.isEmpty else { return }
         viewModel.addClipboardEntries(incoming, limit: Self.limit)
+        Verses.shared.happened(.copiedToHistory)
     }
 }

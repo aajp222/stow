@@ -155,8 +155,14 @@ final class ShelfViewController: NSViewController {
 
     private func configureDropView() {
         dropView.onDrop = { [weak self] incoming in
-            self?.viewModel.add(incoming)
+            guard let self else { return }
+            let stacks = Set(self.viewModel.items.compactMap(\.stackID))
+            self.viewModel.add(incoming)
             Self.tap(.levelChange)
+            Verses.shared.happened(.stowed)
+            if !Set(self.viewModel.items.compactMap(\.stackID)).isSubset(of: stacks) {
+                Verses.shared.happened(.stacked)
+            }
         }
         dropView.onTargetedChange = { [weak self] isTargeted in
             self?.setDropTargeted(isTargeted)
@@ -244,6 +250,9 @@ final class ShelfViewController: NSViewController {
         collectionView.setAccessibilityLabel("Shelf")
         collectionView.contextMenuProvider = { [weak self] onItem in
             guard let self else { return nil }
+            if onItem {
+                Verses.shared.happened(.openedMenu)
+            }
             return self.contextMenus.menu(for: onItem ? self.selectedItems : [])
         }
         contextMenus.shareAnchor = { [weak self] in
@@ -619,10 +628,12 @@ final class ShelfViewController: NSViewController {
                     PuffOfSmoke.show(at: endPoint)
                 }
                 viewModel.remove(Set(ids))
+                Verses.shared.happened(.flickedOff)
             }
             return
         }
         viewModel.finishDragOut(of: ids, operation: operation)
+        Verses.shared.happened(.draggedOut)
     }
 
     // MARK: - Reordering
@@ -689,6 +700,16 @@ final class ShelfViewController: NSViewController {
     /// haptic feedback" turns these off.
     private static func tap(_ pattern: NSHapticFeedbackManager.FeedbackPattern) {
         NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
+    }
+
+    /// A progress bubble for this shelf with a few words beside it.
+    func makeCaptionedBubble() -> ShelfProgressBubble? {
+        ShelfProgressBubble(
+            shelfWindow: view.window,
+            showsCaption: true,
+            rowScreenFrame: { [weak self] id in self?.screenFrame(ofRowContaining: id) },
+            setHiddenItems: { [weak self] ids in self?.setHiddenItems(ids) }
+        )
     }
 
     /// Where the row holding item `id` is on screen, scrolled into view first. Nil if

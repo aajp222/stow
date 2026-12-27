@@ -56,9 +56,18 @@ final class AppSettings {
         static let stowScreenshots = "StowScreenshots"
         static let keepClipboardHistory = "KeepClipboardHistory"
         static let screenshotFolder = "ScreenshotFolderBookmark"
+        static let promptOnCardInsert = "PromptOnCardInsert"
+        static let offloadDestination = "OffloadDestinationBookmark"
+        static let secondDestination = "OffloadSecondDestinationBookmark"
+        static let offloadProjectTemplate = "OffloadProjectTemplate"
+        static let offloadSubfolders = "OffloadSubfolders"
+        static let recentClients = "RecentClients"
+        static let sortOffloadByType = "SortOffloadByType"
         static let checkForUpdates = "CheckForUpdates"
         static let lastUpdateCheck = "LastUpdateCheck"
         static let hasSeenWelcome = "HasSeenWelcome"
+        static let showVerses = "ShowVerses"
+        static let seenVerses = "SeenVerses"
     }
 
     /// The allowed range for "Items shown before scrolling".
@@ -78,8 +87,11 @@ final class AppSettings {
             Key.showCountInMenuBar: true,
             Key.stowScreenshots: false,
             Key.keepClipboardHistory: false,
+            Key.promptOnCardInsert: true,
+            Key.sortOffloadByType: true,
             Key.checkForUpdates: true,
             Key.hasSeenWelcome: false,
+            Key.showVerses: true,
         ])
         loginItemStatus = SMAppService.mainApp.status
     }
@@ -209,6 +221,98 @@ final class AppSettings {
         }
     }
 
+    // MARK: - Offload
+
+    /// Show a notice when a camera card is plugged in.
+    var promptOnCardInsert: Bool {
+        get {
+            access(keyPath: \.promptOnCardInsert)
+            return defaults.bool(forKey: Key.promptOnCardInsert)
+        }
+        set {
+            withMutation(keyPath: \.promptOnCardInsert) {
+                defaults.set(newValue, forKey: Key.promptOnCardInsert)
+            }
+        }
+    }
+
+    /// The drive or folder shoots are copied to, as a bookmark, so it's still found if
+    /// it's renamed or mounted somewhere else.
+    var offloadDestinationBookmark: Data? {
+        get {
+            access(keyPath: \.offloadDestinationBookmark)
+            return defaults.data(forKey: Key.offloadDestination)
+        }
+        set {
+            withMutation(keyPath: \.offloadDestinationBookmark) {
+                defaults.set(newValue, forKey: Key.offloadDestination)
+            }
+        }
+    }
+
+    /// Another drive or folder every shoot is copied to as well, or nil for one copy.
+    var secondDestinationBookmark: Data? {
+        get {
+            access(keyPath: \.secondDestinationBookmark)
+            return defaults.data(forKey: Key.secondDestination)
+        }
+        set {
+            withMutation(keyPath: \.secondDestinationBookmark) {
+                defaults.set(newValue, forKey: Key.secondDestination)
+            }
+        }
+    }
+
+    /// The folders made for each shoot.
+    var folderTemplate: FolderTemplate {
+        get {
+            access(keyPath: \.folderTemplate)
+            return FolderTemplate(
+                project: defaults.string(forKey: Key.offloadProjectTemplate) ?? FolderTemplate.standard.project,
+                subfolders: defaults.string(forKey: Key.offloadSubfolders) ?? FolderTemplate.standard.subfolders
+            )
+        }
+        set {
+            withMutation(keyPath: \.folderTemplate) {
+                defaults.set(newValue.project, forKey: Key.offloadProjectTemplate)
+                defaults.set(newValue.subfolders, forKey: Key.offloadSubfolders)
+            }
+        }
+    }
+
+    /// Put RAW, JPEG and video files in folders of their own.
+    var sortOffloadByType: Bool {
+        get {
+            access(keyPath: \.sortOffloadByType)
+            return defaults.bool(forKey: Key.sortOffloadByType)
+        }
+        set {
+            withMutation(keyPath: \.sortOffloadByType) {
+                defaults.set(newValue, forKey: Key.sortOffloadByType)
+            }
+        }
+    }
+
+    /// Clients you've offloaded for, most recent first.
+    private(set) var recentClients: [String] {
+        get {
+            access(keyPath: \.recentClients)
+            return defaults.stringArray(forKey: Key.recentClients) ?? []
+        }
+        set {
+            withMutation(keyPath: \.recentClients) {
+                defaults.set(newValue, forKey: Key.recentClients)
+            }
+        }
+    }
+
+    func rememberClient(_ client: String) {
+        let client = client.trimmingCharacters(in: .whitespaces)
+        guard !client.isEmpty else { return }
+        let others = recentClients.filter { $0.localizedCaseInsensitiveCompare(client) != .orderedSame }
+        recentClients = Array(([client] + others).prefix(20))
+    }
+
     // MARK: - Updates and welcome
 
     /// Look for a newer version on GitHub once a day (downloaded copies only; the App
@@ -231,7 +335,38 @@ final class AppSettings {
         set { defaults.set(newValue, forKey: Key.lastUpdateCheck) }
     }
 
-    /// Whether the welcome card has been shown (it opens by itself only once).
+    /// Show a couplet the first time you use something (see Verses).
+    var showVerses: Bool {
+        get {
+            access(keyPath: \.showVerses)
+            return defaults.bool(forKey: Key.showVerses)
+        }
+        set {
+            withMutation(keyPath: \.showVerses) {
+                defaults.set(newValue, forKey: Key.showVerses)
+            }
+        }
+    }
+
+    /// The couplet for `moment` if it's never been shown, which it now has been.
+    func takeCouplet(for moment: Moment) -> [String]? {
+        guard showVerses, let couplet = moment.couplet else { return nil }
+        var seen = defaults.stringArray(forKey: Key.seenVerses) ?? []
+        guard !seen.contains(moment.rawValue) else { return nil }
+        seen.append(moment.rawValue)
+        defaults.set(seen, forKey: Key.seenVerses)
+        return couplet
+    }
+
+    /// Someone who already had Stow before there were verses knows its older features,
+    /// so only the new ones get a couplet. Call before the tour is first shown.
+    func skipVersesForExistingUsers() {
+        guard hasSeenWelcome, defaults.object(forKey: Key.seenVerses) == nil else { return }
+        let old = Moment.allCases.filter { !Moment.newInOffload.contains($0) }
+        defaults.set(old.map(\.rawValue), forKey: Key.seenVerses)
+    }
+
+    /// Whether the tour has been shown (it plays by itself only once).
     var hasSeenWelcome: Bool {
         get { defaults.bool(forKey: Key.hasSeenWelcome) }
         set { defaults.set(newValue, forKey: Key.hasSeenWelcome) }

@@ -172,6 +172,15 @@ final class ShelfPanelController {
         })
     }
 
+    /// A progress bubble with room for a few words, for offloading a card. Brings the
+    /// shelf in first, since that's what the bubble rises out of.
+    func makeCaptionedBubble() -> ShelfProgressBubble? {
+        if !isShown {
+            show(on: Self.screenWithMouse())
+        }
+        return viewController.makeCaptionedBubble()
+    }
+
     // MARK: - Following drags
 
     /// A drag started somewhere on the Mac. Bring the shelf to the display the pointer

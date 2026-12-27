@@ -74,6 +74,7 @@ struct SettingsView: View {
                         .foregroundStyle(.red)
                 }
                 Toggle("Show the number of items in the menu bar", isOn: $settings.showCountInMenuBar)
+                Toggle("Show a verse the first time you use something", isOn: $settings.showVerses)
             } header: {
                 Text("General")
             } footer: {
@@ -154,6 +155,60 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Tell me when a camera card is plugged in", isOn: $settings.promptOnCardInsert)
+                LabeledContent("Copy shoots to") {
+                    HStack {
+                        Text(name(of: settings.offloadDestinationBookmark, unset: "Not chosen"))
+                            .foregroundStyle(.secondary)
+                        Button("Change…") {
+                            if let bookmark = OffloadSetupModel.pickDestination() {
+                                settings.offloadDestinationBookmark = bookmark
+                            }
+                        }
+                    }
+                }
+                LabeledContent("Second copy to") {
+                    HStack {
+                        Text(name(of: settings.secondDestinationBookmark, unset: "Off"))
+                            .foregroundStyle(.secondary)
+                        if settings.secondDestinationBookmark != nil {
+                            Button("Turn Off") { settings.secondDestinationBookmark = nil }
+                        }
+                        Button(settings.secondDestinationBookmark == nil ? "Choose…" : "Change…") {
+                            if let bookmark = OffloadSetupModel.pickDestination() {
+                                settings.secondDestinationBookmark = bookmark
+                            }
+                        }
+                    }
+                }
+                if copiesShareADrive {
+                    Text("Both copies would be on the same drive. A second drive keeps them safer.")
+                        .foregroundStyle(.orange)
+                }
+                Toggle("Sort RAW, JPEG and video into their own folders", isOn: $settings.sortOffloadByType)
+                LabeledContent("Folder style") {
+                    FolderStyleMenu(settings: settings)
+                        .fixedSize()
+                }
+                TextField("Project folder", text: $settings.folderTemplate.project)
+                TextField("Folders inside", text: $settings.folderTemplate.subfolders)
+                if let problem = settings.folderTemplate.problem {
+                    Text(problem)
+                        .foregroundStyle(.red)
+                }
+                LabeledContent("Example") {
+                    Text(folderExample)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            } header: {
+                Text("Offload")
+            } footer: {
+                Text("Stow recognizes cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way. A second copy is made from the card and checked the same way.\n\nAlready have your own system? Choose Folder Style → Match a Shoot I Already Have…, and Stow copies how it's organized.\n\nIn the folder names, {year}, {month}, {day}, {date}, {client} and {project} are filled in for each shoot. {date:yyyy-MM-dd} writes the date your way. Use / for a folder in a folder, and commas between the folders inside.")
+            }
+
+            Section {
                 HStack(spacing: 12) {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
@@ -184,6 +239,23 @@ struct SettingsView: View {
         .formStyle(.grouped)
         // The form scrolls if the screen is too short for all of it.
         .frame(width: 460, height: 640)
+    }
+
+    private var folderExample: String {
+        settings.folderTemplate.projectPath(client: "WPI Athletics", project: "Football vs RPI", date: Date())
+            .joined(separator: " › ")
+    }
+
+    private func name(of bookmark: Data?, unset: String) -> String {
+        guard let bookmark else { return unset }
+        if let destination = OffloadDestination(bookmark: bookmark) { return destination.name }
+        return "\(OffloadDestination.savedName(in: bookmark) ?? "Drive") (not connected)"
+    }
+
+    private var copiesShareADrive: Bool {
+        guard let first = settings.offloadDestinationBookmark.flatMap({ OffloadDestination(bookmark: $0) }),
+              let second = settings.secondDestinationBookmark.flatMap({ OffloadDestination(bookmark: $0) }) else { return false }
+        return first.isOnSameDrive(as: second)
     }
 
     // MARK: - Screenshots folder

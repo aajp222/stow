@@ -28,11 +28,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var shelf = ShelfPanelController(viewModel: viewModel, settings: settings)
     private lazy var updateChecker = UpdateChecker(settings: settings)
     private lazy var settingsWindow = SettingsWindowController(settings: settings, updateChecker: updateChecker)
-    private lazy var welcomeWindow = WelcomeWindowController(settings: settings)
+    private lazy var tour = TourController(settings: settings) { [weak self] in self?.viewModel.items.isEmpty ?? true }
     private let dragMonitor = DragMonitor()
     private let screenshotWatcher = ScreenshotWatcher()
     private lazy var clipboardWatcher = ClipboardWatcher(viewModel: viewModel)
     private let shareInbox = ShareInbox()
+    private let cardWatcher = CardWatcher()
+    private lazy var cardNotice = CardNoticePanel()
+    private lazy var offloadSetup = OffloadSetupController(settings: settings)
+    private let offload = OffloadController()
+    private lazy var history = OffloadHistory()
+    private lazy var historyWindow = OffloadHistoryWindowController(history: history)
     private var autosave: ShelfAutosave?
     private var hotKey: HotKey?
 
@@ -41,6 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var clearShelfItem: NSMenuItem?
     private var resetPositionItem: NSMenuItem?
     private var updateAvailableItem: NSMenuItem?
+    private var offloadCardItem: NSMenuItem?
+    private var offloadStatusItem: NSMenuItem?
 
     /// True when the app is only hosting the unit tests (StowTests), which exercise
     /// the pieces directly: then the menu bar item, shelf and watchers stay off.
@@ -77,17 +85,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // New screenshots, and things shared from other apps' Share menus, land on
         // the shelf like a drop.
-        screenshotWatcher.onScreenshots = { [weak self] urls in self?.stow(urls.map { .file($0) }) }
+        screenshotWatcher.onScreenshots = { [weak self] urls in
+            self?.stow(urls.map { .file($0) })
+            Verses.shared.happened(.screenshotLanded)
+        }
         observeScreenshotSetting()
         observeClipboardSetting()
         shareInbox.onItems = { [weak self] items in self?.stow(items) }
         shareInbox.start()
+
+        cardWatcher.onCardReady = { [weak self] card in self?.cardReady(card) }
+        cardWatcher.onCardRemoved = { [weak self] card in
+            if self?.cardNotice.source === card {
+                self?.cardNotice.close()
+            }
+            if self?.offloadSetup.source === card {
+                self?.offloadSetup.close()
+            }
+            self?.offload.cardRemoved(card)
+        }
+        cardWatcher.recall = { [weak self] card, inventory in
+            guard let self else { return nil }
+            let second = self.settings.secondDestinationBookmark.flatMap { OffloadDestination(bookmark: $0) }
+            return await self.history.memory(ofCard: card.volumeID, inventory, second: second?.url)
+        }
+        offload.onRecord = { [weak self] job in self?.history.save(job.record, files: job.rememberedFiles) }
+        offload.onEnded = { [weak self] job in
+            // Count the card again, so its notice and Offload Card… know what's copied.
+            guard let self, self.cardWatcher.cards.contains(where: { $0 === job.source }) else { return }
+            job.source.read {}
+        }
+        offload.onAddToShelf = { [weak self] job in self?.addToShelf(job) }
+        cardNotice.onOffload = { [weak self] source in self?.startOffload(source) }
+        offloadSetup.isBusy = { [weak self] in self?.offload.isCopying ?? false }
+        offloadSetup.onReady = { [weak self] jobs in self?.offload.start(jobs) }
+        offload.findCard = { [weak self] card in self?.cardWatcher.url(of: card) }
+        offload.makeProgress = { [weak self] in
+            if let bubble = self?.shelf.makeCaptionedBubble() { return bubble }
+            return VideoProgressPanel()
+        }
+        cardWatcher.start()
 
         // The keyboard shortcut (⌃⌥S unless you pick another in Settings) shows or
         // hides the shelf from anywhere. Shown this way, the shelf takes the keyboard,
         // so the arrow keys and typing to filter work straight away.
         hotKey = HotKey { [weak self] in
             self?.shelf.toggle(focus: true)
+            Verses.shared.happened(.usedShortcut)
         }
         observeShortcut()
 
@@ -96,8 +140,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             shelf.show(on: ShelfPanelController.screenWithMouse())
         }
 
+        settings.skipVersesForExistingUsers()
+        Verses.shared.start(settings: settings)
         if !settings.hasSeenWelcome {
-            welcomeWindow.show()
+            tour.show()
         }
         updateChecker.checkIfDue()
     }
@@ -108,6 +154,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if urls.contains(where: { $0.scheme == "stow" }) {
             shareInbox.importPending()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        offload.confirmQuit() ? .terminateNow : .terminateCancel
     }
 
     /// Puts things on the shelf that didn't arrive by a drop, and shows it.
@@ -167,6 +217,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let clear = makeItem("Clear Shelf", action: #selector(clearShelf))
         menu.addItem(clear)
         menu.addItem(.separator())
+        // Shown only while there's an offload to look at.
+        let offloadStatus = makeItem("", action: #selector(showOffloadStatus))
+        offloadStatus.isHidden = true
+        menu.addItem(offloadStatus)
+        let offloadCard = makeItem("Offload Card…", action: #selector(offloadCard))
+        menu.addItem(offloadCard)
+        menu.addItem(makeItem("Offload from Folder…", action: #selector(offloadFromFolder)))
+        menu.addItem(makeItem("Offload History…", action: #selector(showOffloadHistory)))
+        menu.addItem(.separator())
         menu.addItem(makeItem("Settings…", action: #selector(showSettings), keyEquivalent: ","))
         menu.addItem(makeItem("How to Use Stow", action: #selector(showWelcome)))
         let updatesItem = makeItem("Check for Updates…", action: #selector(checkForUpdates))
@@ -184,6 +243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clearShelfItem = clear
         resetPositionItem = resetPosition
         updateAvailableItem = updateAvailable
+        offloadCardItem = offloadCard
+        offloadStatusItem = offloadStatus
         observeStatusItem()
     }
 
@@ -214,6 +275,124 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: "Stow, \(count) items on the shelf"
         }
         button.setAccessibilityLabel(label)
+        showOffload(on: button)
+    }
+
+    /// While a card is being copied, the icon shows how far it's got; if the copy needs
+    /// you, it shows that until it's sorted out.
+    private func showOffload(on button: NSStatusBarButton) {
+        guard let job = offload.job, !offload.isComplete else { return }
+        let isCopying = job.state == .copying
+        button.image = NSImage(systemSymbolName: isCopying ? "tray.and.arrow.down.fill" : "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        button.title = isCopying ? "\(offload.percent)%" : ""
+        button.imagePosition = isCopying ? .imageLeading : .imageOnly
+        button.setAccessibilityLabel(isCopying ? "Stow, copying a card, \(offload.percent) percent" : "Stow, a card isn't finished copying")
+    }
+
+    // MARK: - Camera cards
+
+    /// A card has been counted. The notice may already be up for it (Offload Card…
+    /// was picked while it was counting); otherwise show one, if that's on. An empty
+    /// card has nothing to lose, so it doesn't interrupt.
+    private func cardReady(_ card: OffloadSource) {
+        if cardNotice.source === card {
+            cardNotice.contentChanged()
+            return
+        }
+        if case .ready(let inventory) = card.state, inventory.files.isEmpty { return }
+        if settings.promptOnCardInsert {
+            cardNotice.show(card)
+        }
+    }
+
+    /// Opens the project panel once the files have been counted. Until then, or if
+    /// there's nothing to offload, the notice says so.
+    private func startOffload(_ source: OffloadSource) {
+        // This card's copy is under way or unfinished: that's what to show.
+        if let job = offload.job, !offload.isComplete, job.source === source || cardWatcher.isSameCard(job.source, source) {
+            cardNotice.close()
+            offload.showStatus()
+            return
+        }
+        if case .ready(let inventory) = source.state, !inventory.files.isEmpty {
+            cardNotice.close()
+            // All copied before: there's nothing to name, only copies to check.
+            if source.isAllCopied, let memory = source.memory, let latest = memory.latest,
+               let folder = memory.known.values.first(where: { $0.projectFolder.path == latest.projectFolder?.path })?.projectFolder
+                ?? memory.known.values.first?.projectFolder,
+               !offload.isCopying {
+                checkCopies(of: source, inventory, memory, latest, in: folder)
+            } else {
+                offloadSetup.show(source, inventory)
+            }
+        } else {
+            cardNotice.show(source)
+        }
+    }
+
+    /// Reads every earlier copy again. If one has been lost or damaged since, it's
+    /// copied afresh into the last project.
+    private func checkCopies(of source: OffloadSource, _ inventory: CardInventory, _ memory: CardMemory, _ latest: OffloadRecord, in folder: URL) {
+        let template = settings.folderTemplate
+        let layout = OffloadLayout(
+            subfolders: template.subfolderPaths(client: latest.client, project: latest.project, date: latest.shootDate),
+            sortByType: settings.sortOffloadByType
+        )
+        func makeJob(_ folder: URL, _ name: String, _ known: [String: KnownCopy]) -> OffloadJob {
+            let job = OffloadJob(
+                source: source, files: inventory.files, projectFolder: folder, destinationName: name, layout: layout, known: known
+            )
+            job.client = latest.client
+            job.project = latest.project
+            job.shootDate = latest.shootDate
+            return job
+        }
+        let first = makeJob(folder, memory.known.values.first { $0.projectFolder == folder }?.destinationName ?? latest.destinationName, memory.known)
+        guard let second = settings.secondDestinationBookmark.flatMap({ OffloadDestination(bookmark: $0) }) else {
+            offload.start([first])
+            return
+        }
+        // The second copy is checked too, or made now if it hasn't been.
+        let path = template.projectPath(client: latest.client, project: latest.project, date: latest.shootDate)
+        Task {
+            do {
+                let folder = try await ProjectFolders.create(in: second.url, project: path, subfolders: layout.subfolders)
+                offload.start([first, makeJob(folder, second.name, memory.onSecond)])
+            } catch {
+                Dialog.showProblem("Couldn't make the second copy", details: error.localizedDescription)
+                offload.start([first])
+            }
+        }
+    }
+
+    /// The folders the photos went into, as a stack named after the shoot.
+    private func addToShelf(_ job: OffloadJob) {
+        let folders = Set(job.rememberedFiles.map { (($0.path as NSString).deletingLastPathComponent) })
+            .filter { !$0.isEmpty }
+            .sorted()
+            .map { job.projectFolder.appending(path: $0, directoryHint: .isDirectory) }
+        viewModel.addStack(folders.count >= 2 ? folders : [job.projectFolder], named: job.projectFolder.lastPathComponent)
+        shelf.show(on: ShelfPanelController.screenWithMouse())
+    }
+
+    /// Offload Card… is a plain command for one card, and a submenu to pick from when
+    /// several are plugged in.
+    private func updateOffloadCardItem() {
+        guard let item = offloadCardItem else { return }
+        let cards = cardWatcher.cards
+        item.isEnabled = !cards.isEmpty
+        item.representedObject = cards.first
+        guard cards.count > 1 else {
+            item.submenu = nil
+            return
+        }
+        let submenu = NSMenu()
+        for card in cards {
+            let choice = makeItem(card.name, action: #selector(offloadCard))
+            choice.representedObject = card
+            submenu.addItem(choice)
+        }
+        item.submenu = submenu
     }
 
     // MARK: - Keyboard shortcut
@@ -257,6 +436,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         updateChecker.checkIfDue()
         resetPositionItem?.isEnabled = shelf.hasCustomPlacement
+        updateOffloadCardItem()
+        offloadStatusItem?.title = offload.menuTitle ?? ""
+        offloadStatusItem?.isHidden = offload.menuTitle == nil
     }
 
     // MARK: - Actions
@@ -274,12 +456,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         viewModel.clear()
     }
 
+    @objc private func offloadCard(_ sender: NSMenuItem) {
+        guard let card = sender.representedObject as? OffloadSource else { return }
+        startOffload(card)
+    }
+
+    @objc private func showOffloadStatus() {
+        offload.showStatus()
+    }
+
+    @objc private func showOffloadHistory() {
+        historyWindow.show()
+    }
+
+    /// For anything Stow doesn't recognise as a card: pick the folder yourself.
+    @objc private func offloadFromFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the card or folder to offload from."
+        guard Dialog.run({ panel.runModal() }) == .OK, let folder = panel.url else { return }
+        let source = OffloadSource(url: folder, isCard: false)
+        cardNotice.show(source)
+        source.read { [weak self] in
+            // Unless the notice was closed, or another card's took its place.
+            if self?.cardNotice.source === source {
+                self?.startOffload(source)
+            }
+        }
+    }
+
     @objc private func showSettings() {
         settingsWindow.show()
     }
 
     @objc private func showWelcome() {
-        welcomeWindow.show()
+        tour.show()
     }
 
     @objc private func checkForUpdates() {
