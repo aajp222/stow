@@ -74,6 +74,7 @@ struct SettingsView: View {
                         .foregroundStyle(.red)
                 }
                 Toggle("Show the number of items in the menu bar", isOn: $settings.showCountInMenuBar)
+                Toggle("Show a verse the first time you use something", isOn: $settings.showVerses)
             } header: {
                 Text("General")
             } footer: {
@@ -186,7 +187,7 @@ struct SettingsView: View {
             } header: {
                 Text("Offload")
             } footer: {
-                Text("Stow recognises cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way.\n\nAlready have your own system? Choose Folder Style → Match a Shoot I Already Have…, and Stow copies how it's organised.\n\nIn the folder names, {year}, {month}, {day}, {date}, {client} and {project} are filled in for each shoot. {date:yyyy-MM-dd} writes the date your way. Use / for a folder in a folder, and commas between the folders inside.")
+                Text("Stow recognizes cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way.\n\nAlready have your own system? Choose Folder Style → Match a Shoot I Already Have…, and Stow copies how it's organized.\n\nIn the folder names, {year}, {month}, {day}, {date}, {client} and {project} are filled in for each shoot. {date:yyyy-MM-dd} writes the date your way. Use / for a folder in a folder, and commas between the folders inside.")
             }
 
             Section {

@@ -36,7 +36,7 @@ final class FolderMatchWindow {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.prompt = "Choose"
-        panel.message = "Choose the folder of one shoot that's organised the way you like. Stow only looks at the folder names."
+        panel.message = "Choose the folder of one shoot that's organized the way you like. Stow only looks at the folder names."
         guard Dialog.run({ panel.runModal() }) == .OK, let shoot = panel.url else { return }
         guard !FolderMatch.possibleRoots(for: shoot).isEmpty else {
             Dialog.showProblem("Choose a single shoot", details: "That's a whole disk. Choose the folder of one shoot on it.")
@@ -58,6 +58,7 @@ final class FolderMatchWindow {
             if let bookmark = ScreenshotWatcher.bookmark(for: model.match.root) {
                 settings.offloadDestinationBookmark = bookmark
             }
+            Verses.shared.happened(.foldersMatched)
             self?.window?.close()
         }
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))

@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var shelf = ShelfPanelController(viewModel: viewModel, settings: settings)
     private lazy var updateChecker = UpdateChecker(settings: settings)
     private lazy var settingsWindow = SettingsWindowController(settings: settings, updateChecker: updateChecker)
-    private lazy var welcomeWindow = WelcomeWindowController(settings: settings)
+    private lazy var tour = TourController(settings: settings) { [weak self] in self?.viewModel.items.isEmpty ?? true }
     private let dragMonitor = DragMonitor()
     private let screenshotWatcher = ScreenshotWatcher()
     private lazy var clipboardWatcher = ClipboardWatcher(viewModel: viewModel)
@@ -85,7 +85,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // New screenshots, and things shared from other apps' Share menus, land on
         // the shelf like a drop.
-        screenshotWatcher.onScreenshots = { [weak self] urls in self?.stow(urls.map { .file($0) }) }
+        screenshotWatcher.onScreenshots = { [weak self] urls in
+            self?.stow(urls.map { .file($0) })
+            Verses.shared.happened(.screenshotLanded)
+        }
         observeScreenshotSetting()
         observeClipboardSetting()
         shareInbox.onItems = { [weak self] items in self?.stow(items) }
@@ -121,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // so the arrow keys and typing to filter work straight away.
         hotKey = HotKey { [weak self] in
             self?.shelf.toggle(focus: true)
+            Verses.shared.happened(.usedShortcut)
         }
         observeShortcut()
 
@@ -129,8 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             shelf.show(on: ShelfPanelController.screenWithMouse())
         }
 
+        settings.skipVersesForExistingUsers()
+        Verses.shared.start(settings: settings)
         if !settings.hasSeenWelcome {
-            welcomeWindow.show()
+            tour.show()
         }
         updateChecker.checkIfDue()
     }
@@ -475,7 +481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showWelcome() {
-        welcomeWindow.show()
+        tour.show()
     }
 
     @objc private func checkForUpdates() {

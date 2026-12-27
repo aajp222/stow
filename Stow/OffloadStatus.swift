@@ -73,6 +73,9 @@ final class OffloadController {
             Task {
                 await progress?.finish { [] }
                 showStatus()
+                if job.source.isCard {
+                    Verses.shared.happened(.cardIsSafe)
+                }
             }
         } else {
             progress?.close()

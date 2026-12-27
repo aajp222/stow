@@ -4,10 +4,15 @@ import SwiftUI
 /// A floating Liquid Glass card like the progress window, near the top of the screen.
 /// `takesKeyboard` lets you type in it, without making Stow the active app.
 final class GlassCardPanel: NSPanel {
-    private let takesKeyboard: Bool
+    /// Which end of the screen it sits at, and stays put at when it changes size.
+    enum Edge { case top, bottom }
 
-    init(width: CGFloat, takesKeyboard: Bool = false) {
+    private let takesKeyboard: Bool
+    private let edge: Edge
+
+    init(width: CGFloat, takesKeyboard: Bool = false, edge: Edge = .top) {
         self.takesKeyboard = takesKeyboard
+        self.edge = edge
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: width, height: 100),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -28,7 +33,8 @@ final class GlassCardPanel: NSPanel {
 
     override var canBecomeKey: Bool { takesKeyboard }
 
-    /// Shows `view` at the top centre of the screen you're on, clear of the menu bar.
+    /// Shows `view` at the top (or bottom) centre of the screen you're on, clear of the
+    /// menu bar and the Dock.
     func present(_ view: some View) {
         let glass = NSGlassEffectView()
         glass.cornerRadius = 24
@@ -36,7 +42,8 @@ final class GlassCardPanel: NSPanel {
         contentView = glass
         fitToContent()
         if let visible = (ShelfPanelController.screenWithMouse() ?? NSScreen.main)?.visibleFrame {
-            setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: visible.maxY - frame.height - 24))
+            let y = edge == .top ? visible.maxY - frame.height - 24 : visible.minY + 24
+            setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: y))
         }
         orderFrontRegardless()
         if takesKeyboard {
@@ -44,13 +51,14 @@ final class GlassCardPanel: NSPanel {
         }
     }
 
-    /// Fits the window to its contents, keeping the top edge where it is.
+    /// Fits the window to its contents, keeping its edge where it is.
     func fitToContent() {
         guard let hosting = (contentView as? NSGlassEffectView)?.contentView else { return }
         hosting.layoutSubtreeIfNeeded()
         let size = hosting.fittingSize
         guard size != frame.size else { return }
-        setFrame(NSRect(x: frame.minX, y: frame.maxY - size.height, width: size.width, height: size.height), display: true)
+        let y = edge == .top ? frame.maxY - size.height : frame.minY
+        setFrame(NSRect(x: frame.minX, y: y, width: size.width, height: size.height), display: true)
         invalidateShadow()
     }
 }

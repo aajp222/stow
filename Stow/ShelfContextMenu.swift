@@ -435,6 +435,7 @@ final class ShelfContextMenu: NSObject {
             do {
                 let results = try await Task.detached(priority: .userInitiated) { try await work(folder) }.value
                 viewModel.addStowCopies(results, after: anchor)
+                Verses.shared.happened(.madeSomething)
             } catch {
                 Dialog.showProblem(failureTitle, details: error.localizedDescription)
             }
@@ -529,6 +530,7 @@ final class ShelfContextMenu: NSObject {
                 await progress.finish { [viewModel] in
                     viewModel.addStowCopies(results, after: anchor)
                 }
+                Verses.shared.happened(verb == "Downloading" ? .downloaded : .madeSomething)
             } catch {
                 // Cancel isn't a problem to report.
                 if !Task.isCancelled {
@@ -584,6 +586,7 @@ final class ShelfContextMenu: NSObject {
             do {
                 let results = try await Task.detached(priority: .userInitiated) { try work(folder) }.value
                 viewModel.addStowCopies(results, after: anchor)
+                Verses.shared.happened(.madeSomething)
             } catch {
                 Dialog.showProblem(failureTitle, details: error.localizedDescription)
             }
@@ -741,6 +744,7 @@ final class ShelfContextMenu: NSObject {
             let pattern = BatchRename.Pattern(baseName: nameField.stringValue.trimmingCharacters(in: .whitespaces), startNumber: start)
             let renamed = try BatchRename.rename(urls, pattern: pattern)
             viewModel.relocate(files.map(\.id), to: renamed)
+            Verses.shared.happened(.renamedInOrder)
         } catch {
             Dialog.showProblem("Couldn't rename the files", details: error.localizedDescription)
         }
@@ -844,6 +848,7 @@ final class ShelfContextMenu: NSObject {
 
     @objc private func pinItems() {
         viewModel.setPinned(Set(targets.map { $0.id }), true)
+        Verses.shared.happened(.pinned)
     }
 
     @objc private func unpinItems() {
