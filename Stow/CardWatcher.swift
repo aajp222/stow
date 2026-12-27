@@ -18,6 +18,9 @@ final class OffloadSource: Identifiable {
     /// False for a folder picked by hand.
     let isCard: Bool
     private(set) var state = State.reading
+    /// What's been copied off this card before; nil if it's new to Stow.
+    private(set) var memory: CardMemory?
+    @ObservationIgnored var recall: (CardInventory) async -> CardMemory? = { _ in nil }
 
     @ObservationIgnored private var scan: Task<Void, Never>?
 
@@ -45,9 +48,21 @@ final class OffloadSource: Identifiable {
                 result = .failed(error.localizedDescription, needsPermission: false)
             }
             guard !Task.isCancelled, let self else { return }
+            var memory: CardMemory?
+            if case .ready(let inventory) = result {
+                memory = await self.recall(inventory)
+            }
+            guard !Task.isCancelled else { return }
+            self.memory = memory
             self.state = result
             onDone()
         }
+    }
+
+    /// Everything on it was copied before, and the copies are still there.
+    var isAllCopied: Bool {
+        guard case .ready(let inventory) = state, let memory, !inventory.files.isEmpty else { return false }
+        return memory.known.count == inventory.files.count
     }
 
     func cancel() {
@@ -62,6 +77,8 @@ final class CardWatcher {
 
     /// A card was plugged in (or was already there at launch) and has been counted.
     @ObservationIgnored var onCardReady: (OffloadSource) -> Void = { _ in }
+    /// Looks up what's been copied off a card before.
+    @ObservationIgnored var recall: (OffloadSource, CardInventory) async -> CardMemory? = { _, _ in nil }
     /// A card was taken out or ejected.
     @ObservationIgnored var onCardRemoved: (OffloadSource) -> Void = { _ in }
 
@@ -94,6 +111,10 @@ final class CardWatcher {
         }
         for volume in found where !cards.contains(where: { Self.isSame(volume, $0) }) {
             let card = OffloadSource(url: volume, isCard: true)
+            card.recall = { [weak self, weak card] inventory in
+                guard let self, let card else { return nil }
+                return await self.recall(card, inventory)
+            }
             cards.append(card)
             card.read { [weak self, weak card] in
                 guard let self, let card else { return }

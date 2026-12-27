@@ -48,6 +48,8 @@ nonisolated enum OffloadProblem: Error, Equatable {
     case destinationGone(String)
     case destinationFull(String)
     case destinationLocked(String)
+    /// Everything was copied, but the card couldn't be looked over one last time.
+    case cannotRecheck(String)
 
     var message: String {
         switch self {
@@ -55,6 +57,7 @@ nonisolated enum OffloadProblem: Error, Equatable {
         case .destinationGone(let name): "“\(name)” was disconnected, or the project folder was moved. Reconnect it, then click Resume."
         case .destinationFull(let name): "“\(name)” is full. Free some space, then click Resume."
         case .destinationLocked(let name): "macOS isn't letting Stow save to “\(name)”. Check that it isn't locked and that you can save files there, then click Resume."
+        case .cannotRecheck(let name): "Stow couldn't look over “\(name)” again to make sure nothing was missed. Click Resume to try again."
         }
     }
 }
@@ -133,6 +136,25 @@ nonisolated struct OffloadCopier: Sendable {
             return try copyAndCheck(file)
         } catch let failure as DiskFailure {
             throw await explain(failure)
+        }
+    }
+
+    /// Reads a copy made earlier and compares it with the checksum it had then. False
+    /// if it's gone or has changed; the file is then copied again.
+    @concurrent
+    func isIntact(_ copy: KnownCopy) async throws -> Bool {
+        counter.reset()
+        do {
+            return try checksum(of: copy.url, side: .destination, expecting: nil) == copy.checksum
+        } catch is DiskFailure {
+            // Give a drive that's just been unplugged a moment to disappear.
+            for _ in 0..<5 where ProjectFolders.isFolder(copy.projectFolder) == true {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            guard ProjectFolders.isFolder(copy.projectFolder) == true else {
+                throw OffloadProblem.destinationGone(copy.destinationName)
+            }
+            return false
         }
     }
 

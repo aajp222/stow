@@ -13,6 +13,13 @@ final class OffloadController {
     /// Makes the bubble; the shelf has to be on screen for it to rise out of.
     @ObservationIgnored var makeProgress: () -> any JobProgress = { VideoProgressPanel() }
 
+    /// An offload ended, one way or another: remember it.
+    @ObservationIgnored var onRecord: (OffloadJob) -> Void = { _ in }
+    @ObservationIgnored var onAddToShelf: (OffloadJob) -> Void = { _ in }
+    /// Why the card couldn't be ejected, if it couldn't.
+    private(set) var ejectProblem: String?
+    private(set) var isEjecting = false
+
     @ObservationIgnored private var progress: (any JobProgress)?
     @ObservationIgnored private let panel = GlassCardPanel(width: OffloadStatusView.width)
 
@@ -22,6 +29,7 @@ final class OffloadController {
         guard !isCopying else { return }
         panel.close()
         self.job = job
+        ejectProblem = nil
         let source = job.source
         if source.isCard {
             job.locateSource = { [weak self] in self?.findCard(source) }
@@ -57,6 +65,7 @@ final class OffloadController {
 
     private func jobStopped() {
         guard let job else { return }
+        onRecord(job)
         let progress = self.progress
         self.progress = nil
         if job.isComplete {
@@ -75,6 +84,7 @@ final class OffloadController {
         guard let job else { return }
         panel.present(OffloadStatusView(
             job: job,
+            controller: self,
             onResume: { [weak self] in self?.resume() },
             onStop: { [weak job] in job?.stop() },
             onResize: { [weak self] in self?.panel.fitToContent() },
@@ -93,6 +103,40 @@ final class OffloadController {
         panel.close()
         if job?.isComplete == true {
             job = nil
+        }
+    }
+
+    /// The card was taken out. "Safe to format" was about the card as it was, so it
+    /// doesn't stay up to be believed later.
+    func cardRemoved(_ card: OffloadSource) {
+        guard let job, job.isComplete, job.source === card else { return }
+        closeStatus()
+    }
+
+    /// Only ever from the Eject button. Never forced: if something is using the card,
+    /// say what.
+    func eject() {
+        guard let job, job.isComplete, !isEjecting, let volume = findCard(job.source) else { return }
+        isEjecting = true
+        ejectProblem = nil
+        Task {
+            ejectProblem = await Self.eject(volume)
+            isEjecting = false
+            if ejectProblem == nil {
+                closeStatus()
+            }
+        }
+    }
+
+    /// Nil when it worked, or why it didn't.
+    static func eject(_ volume: URL) async -> String? {
+        do {
+            try await FileManager.default.unmountVolume(at: volume, options: [.allPartitionsAndEjectDisk, .withoutUI])
+            return nil
+        } catch {
+            let process = (error as NSError).userInfo[NSFileManagerUnmountDissentingProcessIdentifierErrorKey] as? Int32
+            let app = process.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName }
+            return "The card is still being used\(app.map { " by \($0)" } ?? ""). Close anything showing its photos, then try again."
         }
     }
 
@@ -119,6 +163,8 @@ final class OffloadController {
         alert.addButton(withTitle: "Quit Anyway")
         guard Dialog.run({ alert.runModal() }) == .alertSecondButtonReturn else { return false }
         job.stop()
+        // There's no waiting for it to wind down, so remember what's done now.
+        onRecord(job)
         return true
     }
 }
@@ -147,9 +193,9 @@ struct OffloadStatusText: Equatable {
             caption = "Stopped"
             status = "You stopped the copy.\(warning)"
         case .finished where job.isComplete:
-            caption = "Finished"
-            title = "\(job.countText) copied and checked"
-            status = "Every copy on “\(job.destinationName)” matches the original."
+            caption = "\(job.countText) verified"
+            title = "\(job.source.isCard ? "Card" : "Folder") is all on \(job.destinationNames)"
+            status = job.source.isCard ? "Safe to format." : "Every copy matches the original."
             isWarning = false
         case .finished:
             caption = "Not finished"
@@ -161,6 +207,7 @@ struct OffloadStatusText: Equatable {
 
 struct OffloadStatusView: View {
     let job: OffloadJob
+    let controller: OffloadController
     let onResume: () -> Void
     let onStop: () -> Void
     let onResize: () -> Void
@@ -210,11 +257,23 @@ struct OffloadStatusView: View {
                 }
             }
 
-            Label(text.status, systemImage: text.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle")
+            Label(text.status, systemImage: text.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .font(.callout.weight(.medium))
-                .foregroundStyle(text.isWarning ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+                .foregroundStyle(text.isWarning ? AnyShapeStyle(.orange) : AnyShapeStyle(.green))
                 .fixedSize(horizontal: false, vertical: true)
 
+            if job.isComplete {
+                Text("It's one copy, though. Keep a second one somewhere else too.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let problem = controller.ejectProblem {
+                Label(problem, systemImage: "eject")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if job.state != .copying, !job.failures.isEmpty {
                 failureList
             }
@@ -254,12 +313,22 @@ struct OffloadStatusView: View {
             if job.state == .copying {
                 Button("Stop", action: onStop)
             } else {
-                Button("Show in Finder") {
+                if job.isComplete {
+                    Button("Add to Shelf") { controller.onAddToShelf(job) }
+                        .help("Put the project's folders on the shelf as a stack")
+                }
+                Button("Open in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([job.projectFolder])
                 }
                 if job.isComplete {
-                    Button("Done", action: onClose)
-                        .buttonStyle(.borderedProminent)
+                    if job.source.isCard {
+                        Button("Eject Card") { controller.eject() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(controller.isEjecting)
+                    } else {
+                        Button("Done", action: onClose)
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else {
                     Button(job.state == .finished ? "Try Again" : "Resume", action: onResume)
                         .buttonStyle(.borderedProminent)

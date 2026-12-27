@@ -21,8 +21,14 @@ final class OffloadJob {
         var id: String { file.path }
     }
 
+    let id = UUID()
     let source: OffloadSource
-    let files: [CardFile]
+    /// Everything on the card. Photos taken after it was first counted join at the end.
+    private(set) var files: [CardFile]
+    /// What to call it in the history.
+    var client = ""
+    var project = ""
+    var shootDate = Date()
     let destinationName: String
     private(set) var projectFolder: URL
 
@@ -30,14 +36,16 @@ final class OffloadJob {
     /// Copied, read back and matching.
     private(set) var verified: [OffloadedFile] = []
     private(set) var failures: [Failure] = []
-    /// 0...1, by bytes. Each file counts twice: once copied, once checked.
+    /// Files copied in an earlier offload. Each is read again and checked, not copied.
+    private(set) var known: [String: KnownCopy]
+    /// 0...1, by bytes. A file to copy counts twice: once copied, once checked.
     private(set) var fraction = 0.0
     /// The same as a whole number, which changes far less often.
     private(set) var percent = 0
     /// Bytes safely copied, plus what's been copied of the current file.
     private(set) var copiedBytes: Int64 = 0
 
-    let totalBytes: Int64
+    private(set) var totalBytes: Int64
 
     /// Finds the card or folder again when resuming: a card put back in can turn up
     /// at a different path.
@@ -47,27 +55,35 @@ final class OffloadJob {
     @ObservationIgnored var onStop: () -> Void = {}
     @ObservationIgnored var beforeCheck: (@Sendable (URL) -> Void)?
 
+    /// Noted at the start: the card gets counted again later on.
+    @ObservationIgnored private let cameras: [CameraMake]
     @ObservationIgnored private let layout: OffloadLayout
     @ObservationIgnored private let projectBookmark: Data?
     @ObservationIgnored private let counter = ByteCounter()
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var runStarted = Date()
     @ObservationIgnored private var fractionAtStart = 0.0
-    @ObservationIgnored private var finishedBytes: Int64 = 0
+    /// Work done, and in all, in bytes read from the card or the destination.
+    @ObservationIgnored private var finishedWork: Int64 = 0
+    @ObservationIgnored private var totalWork: Int64 = 0
+    @ObservationIgnored private var verifiedBytes: Int64 = 0
 
-    init(source: OffloadSource, files: [CardFile], projectFolder: URL, destinationName: String, layout: OffloadLayout) {
+    init(source: OffloadSource, files: [CardFile], projectFolder: URL, destinationName: String, layout: OffloadLayout, known: [String: KnownCopy] = [:]) {
         self.source = source
         self.files = files
         self.projectFolder = projectFolder
         self.destinationName = destinationName
         self.layout = layout
+        self.known = known
+        cameras = if case .ready(let inventory) = source.state { inventory.cameras } else { [] }
         totalBytes = files.reduce(0) { $0 + $1.size }
         projectBookmark = ScreenshotWatcher.bookmark(for: projectFolder)
         locateSource = { [url = source.url] in url }
     }
 
-    /// Every single file is on the destination and matches. The only thing that may
-    /// ever be shown as a success.
+    /// Every single file on the card is on the destination and matches, including any
+    /// that turned up since it was first counted. The only thing that may ever be shown
+    /// as a success. (It only reaches `.finished` after looking the card over again.)
     var isComplete: Bool {
         state == .finished && failures.isEmpty && Set(verified.map(\.sourcePath)) == Set(files.map(\.path))
     }
@@ -79,9 +95,7 @@ final class OffloadJob {
         guard task == nil else { return }
         failures = []
         state = .copying
-        let done = Set(verified.map(\.sourcePath))
-        let remaining = files.filter { !done.contains($0.path) }
-        finishedBytes = verified.reduce(0) { $0 + $1.size }
+        measureWork()
         counter.reset()
         updateProgress(current: nil)
         runStarted = Date()
@@ -93,7 +107,7 @@ final class OffloadJob {
             reason: "Copying a camera card"
         )
         task = Task {
-            let result = await run(remaining)
+            let result = await run()
             ProcessInfo.processInfo.endActivity(activity)
             task = nil
             updateProgress(current: nil)
@@ -106,7 +120,19 @@ final class OffloadJob {
         task?.cancel()
     }
 
-    private func run(_ remaining: [CardFile]) async -> State {
+    private func work(for file: CardFile) -> Int64 {
+        known[file.path] == nil ? file.size * 2 : file.size
+    }
+
+    private func measureWork() {
+        let done = Set(verified.map(\.sourcePath))
+        totalBytes = files.reduce(0) { $0 + $1.size }
+        totalWork = files.reduce(0) { $0 + work(for: $1) }
+        verifiedBytes = verified.reduce(0) { $0 + $1.size }
+        finishedWork = files.reduce(0) { $0 + (done.contains($1.path) ? work(for: $1) : 0) }
+    }
+
+    private func run() async -> State {
         guard let source = locateSource() else { return .paused(.sourceGone(self.source.name)) }
         if let projectBookmark {
             guard let found = OffloadDestination(bookmark: projectBookmark) else {
@@ -124,39 +150,116 @@ final class OffloadJob {
         )
         if let beforeCheck { copier.beforeCheck = beforeCheck }
 
-        for file in remaining {
-            counter.reset()
-            // The copying thread only counts; this looks a few times a second.
-            let ticker = Task {
-                while !Task.isCancelled {
-                    updateProgress(current: file)
-                    try? await Task.sleep(for: .milliseconds(200))
+        while true {
+            let done = Set(verified.map(\.sourcePath)).union(failures.map(\.id))
+            for file in files where !done.contains(file.path) {
+                if let stopped = await handle(file, with: copier) { return stopped }
+            }
+            // Look at the card once more before saying anything about it. It may have
+            // been in use all this time, or changed since it was counted.
+            let now: CardInventory
+            do {
+                now = try await CardScanner.inventory(of: source)
+            } catch {
+                if Task.isCancelled { return .stopped }
+                return .paused(locateSource() == nil || ProjectFolders.isFolder(source) != true
+                    ? .sourceGone(self.source.name) : .cannotRecheck(self.source.name))
+            }
+            if !adopt(now) { return .finished }
+        }
+    }
+
+    /// Takes in what's on the card now. True if there's something new to copy.
+    private func adopt(_ inventory: CardInventory) -> Bool {
+        let before = Dictionary(files.map { ($0.path, $0) }) { first, _ in first }
+        let changed = inventory.files.filter { file in
+            before[file.path].map { !OffloadHistory.isSame($0, file) } ?? true
+        }
+        guard !changed.isEmpty else { return false }
+        let paths = Set(changed.map(\.path))
+        files = files.filter { !paths.contains($0.path) } + changed
+        verified.removeAll { paths.contains($0.sourcePath) }
+        failures.removeAll { paths.contains($0.id) }
+        for path in paths { known[path] = nil }
+        measureWork()
+        return true
+    }
+
+    /// Copies one file, or checks the copy it already has. Returns a state if the
+    /// whole offload has to stop.
+    private func handle(_ file: CardFile, with copier: OffloadCopier) async -> State? {
+        counter.reset()
+        // The copying thread only counts; this looks a few times a second.
+        let ticker = Task {
+            while !Task.isCancelled {
+                updateProgress(current: file)
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        defer { ticker.cancel() }
+        do {
+            if let copy = known[file.path] {
+                if try await copier.isIntact(copy) {
+                    verified.append(OffloadedFile(sourcePath: file.path, path: copy.url.path, size: file.size, checksum: copy.checksum))
+                } else {
+                    // Lost or damaged since: treat it as new.
+                    known[file.path] = nil
+                    measureWork()
+                    counter.reset()
                 }
             }
-            defer { ticker.cancel() }
-            do {
+            if known[file.path] == nil {
                 verified.append(try await copier.copy(file))
-            } catch let problem as OffloadProblem {
-                return .paused(problem)
-            } catch let failure as OffloadFileFailure {
-                failures.append(Failure(file: file, reason: failure.reason))
-            } catch {
-                return .stopped
             }
-            finishedBytes += file.size
+            verifiedBytes += file.size
+        } catch let problem as OffloadProblem {
+            return .paused(problem)
+        } catch let failure as OffloadFileFailure {
+            failures.append(Failure(file: file, reason: failure.reason))
+        } catch {
+            return .stopped
         }
-        return .finished
+        finishedWork += work(for: file)
+        return nil
     }
 
     private func updateProgress(current: CardFile?) {
-        let work = current.map { min(counter.value, $0.size * 2) } ?? 0
-        let copied = current.map { min(work, $0.size) } ?? 0
-        copiedBytes = verified.reduce(0) { $0 + $1.size } + copied
-        let fraction = totalBytes > 0 ? Double(finishedBytes * 2 + work) / Double(totalBytes * 2) : 1
+        let done = current.map { min(counter.value, work(for: $0)) } ?? 0
+        copiedBytes = verifiedBytes + (current.map { min(done, $0.size) } ?? 0)
+        let fraction = totalWork > 0 ? Double(finishedWork + done) / Double(totalWork) : (state == .copying ? 0 : 1)
         self.fraction = min(max(fraction, 0), 1)
         let percent = Int(self.fraction * 100)
         if percent != self.percent { self.percent = percent }
         onProgress()
+    }
+
+    // MARK: - Remembering
+
+    var record: OffloadRecord {
+        OffloadRecord(
+            id: id, date: Date(), cardID: source.isCard ? source.volumeID : nil, cardName: source.name,
+            cameras: cameras, client: client, project: project, shootDate: shootDate,
+            destinationName: destinationName, projectBookmark: projectBookmark, projectPath: projectFolder.path,
+            fileCount: files.count, verifiedCount: verified.count,
+            copiedCount: verified.count { known[$0.sourcePath] == nil },
+            totalSize: totalBytes, isComplete: isComplete
+        )
+    }
+
+    /// What was copied this time, for recognising the card later.
+    var rememberedFiles: [RememberedFile] {
+        let onCard = Dictionary(files.map { ($0.path, $0) }) { first, _ in first }
+        return verified.compactMap { copy in
+            guard known[copy.sourcePath] == nil, let file = onCard[copy.sourcePath] else { return nil }
+            return RememberedFile(card: file, path: copy.path, checksum: copy.checksum)
+        }
+    }
+
+    /// Everywhere the copies are: "Work SSD", or "Work SSD and Archive".
+    var destinationNames: String {
+        var names = Set(verified.compactMap { known[$0.sourcePath]?.destinationName })
+        if names.isEmpty || verified.contains(where: { known[$0.sourcePath] == nil }) { names.insert(destinationName) }
+        return names.sorted().formatted(.list(type: .and))
     }
 
     // MARK: - Words

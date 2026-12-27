@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var cardNotice = CardNoticePanel()
     private lazy var offloadSetup = OffloadSetupController(settings: settings)
     private let offload = OffloadController()
+    private lazy var history = OffloadHistory()
+    private lazy var historyWindow = OffloadHistoryWindowController(history: history)
     private var autosave: ShelfAutosave?
     private var hotKey: HotKey?
 
@@ -97,7 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self?.offloadSetup.source === card {
                 self?.offloadSetup.close()
             }
+            self?.offload.cardRemoved(card)
         }
+        cardWatcher.recall = { [weak self] card, inventory in
+            await self?.history.memory(ofCard: card.volumeID, inventory)
+        }
+        offload.onRecord = { [weak self] job in self?.remember(job) }
+        offload.onAddToShelf = { [weak self] job in self?.addToShelf(job) }
         cardNotice.onOffload = { [weak self] source in self?.startOffload(source) }
         offloadSetup.isBusy = { [weak self] in self?.offload.isCopying ?? false }
         offloadSetup.onReady = { [weak self] job in self?.offload.start(job) }
@@ -203,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let offloadCard = makeItem("Offload Card…", action: #selector(offloadCard))
         menu.addItem(offloadCard)
         menu.addItem(makeItem("Offload from Folder…", action: #selector(offloadFromFolder)))
+        menu.addItem(makeItem("Offload History…", action: #selector(showOffloadHistory)))
         menu.addItem(.separator())
         menu.addItem(makeItem("Settings…", action: #selector(showSettings), keyEquivalent: ","))
         menu.addItem(makeItem("How to Use Stow", action: #selector(showWelcome)))
@@ -294,10 +303,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if case .ready(let inventory) = source.state, !inventory.files.isEmpty {
             cardNotice.close()
-            offloadSetup.show(source, inventory)
+            // All copied before: there's nothing to name, only copies to check.
+            if source.isAllCopied, let memory = source.memory, let latest = memory.latest,
+               let folder = memory.known.values.first(where: { $0.projectFolder.path == latest.projectFolder?.path })?.projectFolder
+                ?? memory.known.values.first?.projectFolder,
+               !offload.isCopying {
+                checkCopies(of: source, inventory, memory, latest, in: folder)
+            } else {
+                offloadSetup.show(source, inventory)
+            }
         } else {
             cardNotice.show(source)
         }
+    }
+
+    /// Reads every earlier copy again. If one has been lost or damaged since, it's
+    /// copied afresh into the last project.
+    private func checkCopies(of source: OffloadSource, _ inventory: CardInventory, _ memory: CardMemory, _ latest: OffloadRecord, in folder: URL) {
+        let template = settings.folderTemplate
+        let job = OffloadJob(
+            source: source,
+            files: inventory.files,
+            projectFolder: folder,
+            destinationName: latest.destinationName,
+            layout: OffloadLayout(
+                subfolders: template.subfolderPaths(client: latest.client, project: latest.project, date: latest.shootDate),
+                sortByType: settings.sortOffloadByType
+            ),
+            known: memory.known
+        )
+        job.client = latest.client
+        job.project = latest.project
+        job.shootDate = latest.shootDate
+        offload.start(job)
+    }
+
+    /// Saves an offload to the history, then looks at the card again so its notice
+    /// and Offload Card… know what's been copied.
+    private func remember(_ job: OffloadJob) {
+        history.save(job.record, files: job.rememberedFiles)
+        if cardWatcher.cards.contains(where: { $0 === job.source }) {
+            job.source.read {}
+        }
+    }
+
+    /// The folders the photos went into, as a stack named after the shoot.
+    private func addToShelf(_ job: OffloadJob) {
+        let folders = Set(job.rememberedFiles.map { (($0.path as NSString).deletingLastPathComponent) })
+            .filter { !$0.isEmpty }
+            .sorted()
+            .map { job.projectFolder.appending(path: $0, directoryHint: .isDirectory) }
+        viewModel.addStack(folders.count >= 2 ? folders : [job.projectFolder], named: job.projectFolder.lastPathComponent)
+        shelf.show(on: ShelfPanelController.screenWithMouse())
     }
 
     /// Offload Card… is a plain command for one card, and a submenu to pick from when
@@ -388,6 +445,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showOffloadStatus() {
         offload.showStatus()
+    }
+
+    @objc private func showOffloadHistory() {
+        historyWindow.show()
     }
 
     /// For anything Stow doesn't recognise as a card: pick the folder yourself.

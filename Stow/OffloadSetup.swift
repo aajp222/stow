@@ -103,6 +103,9 @@ final class OffloadSetupController {
 final class OffloadSetupModel {
     let source: OffloadSource
     let inventory: CardInventory
+    /// Already copied in an earlier offload, and what's left.
+    let known: [String: KnownCopy]
+    let newFiles: [CardFile]
     private let settings: AppSettings
 
     var client = ""
@@ -126,15 +129,24 @@ final class OffloadSetupModel {
         self.source = source
         self.inventory = inventory
         self.settings = settings
+        known = source.memory?.known ?? [:]
+        newFiles = inventory.files.filter { [known] in known[$0.path] == nil }
+        // More from a card you've used before: usually the same client.
+        client = source.memory?.latest?.client ?? ""
     }
 
     func readShootDate() {
-        Task { [weak self, url = source.url, inventory] in
-            guard let found = await ShootDate.read(from: url, inventory), let self else { return }
+        Task { [weak self, url = source.url, newFiles] in
+            guard let found = await ShootDate.read(from: url, CardInventory(files: newFiles)), let self else { return }
             self.shootDate = found
             if !self.hasChosenDate {
                 self.date = found.date
                 self.hasChosenDate = false
+            }
+            // The same day as last time: carry on with the same shoot.
+            if let latest = self.source.memory?.latest, self.project.isEmpty,
+               Calendar.current.isDate(latest.shootDate, inSameDayAs: found.date) {
+                self.project = latest.project
             }
         }
     }
@@ -175,7 +187,7 @@ final class OffloadSetupModel {
         return FolderTreeLine.lines(
             destination: destination?.name ?? "Destination",
             project: template.projectPath(client: client, project: project, date: date),
-            subfolders: layout(client: client, project: project).allFolders(for: Set(inventory.files.map(\.kind)))
+            subfolders: layout(client: client, project: project).allFolders(for: Set(newFiles.map(\.kind)))
         )
     }
 
@@ -209,8 +221,9 @@ final class OffloadSetupModel {
         if destination.isInside(source.url) {
             return "The destination is on the \(source.isCard ? "card" : "folder") you're offloading. Choose another one."
         }
-        if let free = destination.freeSpace, free < inventory.totalSize {
-            let short = (inventory.totalSize - free).formatted(.byteCount(style: .file))
+        let needed = newFiles.reduce(0) { $0 + $1.size }
+        if let free = destination.freeSpace, free < needed {
+            let short = (needed - free).formatted(.byteCount(style: .file))
             return "“\(destination.name)” needs \(short) more free space for these files."
         }
         return nil
@@ -266,13 +279,18 @@ final class OffloadSetupModel {
             do {
                 let folder = try await ProjectFolders.create(in: destination.url, project: path, subfolders: layout.subfolders)
                 settings.rememberClient(client)
-                onReady(OffloadJob(
+                let job = OffloadJob(
                     source: source,
                     files: inventory.files,
                     projectFolder: folder,
                     destinationName: destination.name,
-                    layout: layout
-                ))
+                    layout: layout,
+                    known: known
+                )
+                job.client = trimmedClient
+                job.project = trimmedProject
+                job.shootDate = date
+                onReady(job)
             } catch {
                 failure = error.localizedDescription
             }

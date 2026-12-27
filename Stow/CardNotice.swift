@@ -61,10 +61,10 @@ struct CardNoticeText: Equatable {
     var detail: String?
 
     init(_ source: OffloadSource) {
-        self.init(name: source.name, isCard: source.isCard, state: source.state)
+        self.init(name: source.name, isCard: source.isCard, state: source.state, memory: source.memory)
     }
 
-    init(name: String, isCard: Bool, state: OffloadSource.State) {
+    init(name: String, isCard: Bool, state: OffloadSource.State, memory: CardMemory? = nil) {
         let thing = isCard ? "card" : "folder"
         switch state {
         case .reading:
@@ -94,6 +94,18 @@ struct CardNoticeText: Equatable {
             title = "\(count.formatted()) \(count == 1 ? "file" : "files"), \(size)"
             status = isCard ? "None copied yet. Don't format." : "None copied yet."
             detail = Self.breakdown(of: inventory, name: name)
+            guard let memory, isCard else { return }
+            let known = memory.known.count
+            if known > 0 {
+                title = "\(known.formatted()) of \(count.formatted()) already on \(memory.destinationNames)"
+                let new = count - known
+                status = new > 0
+                    ? "\(new.formatted()) not copied yet. Don't format."
+                    : "Check the copies before you format."
+            } else if !memory.missingDrives.isEmpty {
+                let drives = memory.missingDrives.formatted(.list(type: .and))
+                status = "Copied to \(drives) before, but it isn't connected. Don't format."
+            }
         }
     }
 
@@ -146,6 +158,7 @@ struct CardNoticeView: View {
                     Label(status, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let detail = text.detail {
                     Text(detail)
@@ -190,7 +203,7 @@ struct CardNoticeView: View {
                 }
             } else {
                 if case .ready(let inventory) = source.state, !inventory.files.isEmpty {
-                    Button("Offload…", action: onOffload)
+                    Button(source.isAllCopied ? "Check Copies" : "Offload…", action: onOffload)
                         .buttonStyle(.borderedProminent)
                 }
                 Button("Show in Finder") {
