@@ -102,6 +102,8 @@ struct CardNoticeText: Equatable {
                 status = new > 0
                     ? "\(new.formatted()) not copied yet. Don't format."
                     : "Check the copies before you format."
+            } else if let second = memory.onSecond.values.first {
+                status = "Only on \(second.destinationName) so far. Don't format."
             } else if !memory.missingDrives.isEmpty {
                 let drives = memory.missingDrives.formatted(.list(type: .and))
                 status = "Copied to \(drives) before, but it isn't connected. Don't format."

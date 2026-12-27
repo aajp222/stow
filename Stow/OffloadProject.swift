@@ -290,6 +290,13 @@ nonisolated struct OffloadDestination: Equatable, Sendable {
         return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
+    /// Two copies on one drive go together if the drive does.
+    func isOnSameDrive(as other: OffloadDestination) -> Bool {
+        var a = stat(), b = stat()
+        guard stat(url.path, &a) == 0, stat(other.url.path, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev
+    }
+
     /// Copying a card into itself wouldn't be a copy at all.
     func isInside(_ source: URL) -> Bool {
         let source = source.resolvingSymlinksInPath().standardizedFileURL.pathComponents

@@ -58,6 +58,7 @@ final class AppSettings {
         static let screenshotFolder = "ScreenshotFolderBookmark"
         static let promptOnCardInsert = "PromptOnCardInsert"
         static let offloadDestination = "OffloadDestinationBookmark"
+        static let secondDestination = "OffloadSecondDestinationBookmark"
         static let offloadProjectTemplate = "OffloadProjectTemplate"
         static let offloadSubfolders = "OffloadSubfolders"
         static let recentClients = "RecentClients"
@@ -245,6 +246,19 @@ final class AppSettings {
         set {
             withMutation(keyPath: \.offloadDestinationBookmark) {
                 defaults.set(newValue, forKey: Key.offloadDestination)
+            }
+        }
+    }
+
+    /// Another drive or folder every shoot is copied to as well, or nil for one copy.
+    var secondDestinationBookmark: Data? {
+        get {
+            access(keyPath: \.secondDestinationBookmark)
+            return defaults.data(forKey: Key.secondDestination)
+        }
+        set {
+            withMutation(keyPath: \.secondDestinationBookmark) {
+                defaults.set(newValue, forKey: Key.secondDestination)
             }
         }
     }

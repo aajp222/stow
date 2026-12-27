@@ -58,7 +58,7 @@ final class ShelfProgressBubble: JobProgress {
     /// The swell on the shelf's edge that the bubble rises out of and sinks into.
     private static let neckSize = CGSize(width: 64, height: 22)
     /// Room for the caption beyond the bubble, when there is one.
-    private static let captionRoom: CGFloat = 60
+    private static let captionRoom: CGFloat = 74
     /// The bubbles on screen, so a second one can float on the shelf's other side.
     private static var onScreen: [ShelfProgressBubble] = []
 
@@ -478,7 +478,7 @@ struct ShelfBubbleView: View {
                         .opacity(model.bubbleOpacity)
                     if model.showsCaption, !model.caption.isEmpty {
                         caption
-                            .position(x: center.x, y: center.y + (model.isAbove ? -1 : 1) * 64)
+                            .position(x: center.x, y: center.y + (model.isAbove ? -1 : 1) * (model.caption.count > 3 ? 71 : 64))
                             .opacity(model.isFloating && !model.isFinished ? 1 : 0)
                             .animation(.easeInOut(duration: 0.25), value: model.isFloating)
                     }

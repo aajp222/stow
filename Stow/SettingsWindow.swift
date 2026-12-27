@@ -158,7 +158,7 @@ struct SettingsView: View {
                 Toggle("Tell me when a camera card is plugged in", isOn: $settings.promptOnCardInsert)
                 LabeledContent("Copy shoots to") {
                     HStack {
-                        Text(offloadDestinationName)
+                        Text(name(of: settings.offloadDestinationBookmark, unset: "Not chosen"))
                             .foregroundStyle(.secondary)
                         Button("Change…") {
                             if let bookmark = OffloadSetupModel.pickDestination() {
@@ -166,6 +166,24 @@ struct SettingsView: View {
                             }
                         }
                     }
+                }
+                LabeledContent("Second copy to") {
+                    HStack {
+                        Text(name(of: settings.secondDestinationBookmark, unset: "Off"))
+                            .foregroundStyle(.secondary)
+                        if settings.secondDestinationBookmark != nil {
+                            Button("Turn Off") { settings.secondDestinationBookmark = nil }
+                        }
+                        Button(settings.secondDestinationBookmark == nil ? "Choose…" : "Change…") {
+                            if let bookmark = OffloadSetupModel.pickDestination() {
+                                settings.secondDestinationBookmark = bookmark
+                            }
+                        }
+                    }
+                }
+                if copiesShareADrive {
+                    Text("Both copies would be on the same drive. A second drive keeps them safer.")
+                        .foregroundStyle(.orange)
                 }
                 Toggle("Sort RAW, JPEG and video into their own folders", isOn: $settings.sortOffloadByType)
                 LabeledContent("Folder style") {
@@ -187,7 +205,7 @@ struct SettingsView: View {
             } header: {
                 Text("Offload")
             } footer: {
-                Text("Stow recognizes cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way.\n\nAlready have your own system? Choose Folder Style → Match a Shoot I Already Have…, and Stow copies how it's organized.\n\nIn the folder names, {year}, {month}, {day}, {date}, {client} and {project} are filled in for each shoot. {date:yyyy-MM-dd} writes the date your way. Use / for a folder in a folder, and commas between the folders inside.")
+                Text("Stow recognizes cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way. A second copy is made from the card and checked the same way.\n\nAlready have your own system? Choose Folder Style → Match a Shoot I Already Have…, and Stow copies how it's organized.\n\nIn the folder names, {year}, {month}, {day}, {date}, {client} and {project} are filled in for each shoot. {date:yyyy-MM-dd} writes the date your way. Use / for a folder in a folder, and commas between the folders inside.")
             }
 
             Section {
@@ -228,10 +246,16 @@ struct SettingsView: View {
             .joined(separator: " › ")
     }
 
-    private var offloadDestinationName: String {
-        guard let bookmark = settings.offloadDestinationBookmark else { return "Not chosen" }
+    private func name(of bookmark: Data?, unset: String) -> String {
+        guard let bookmark else { return unset }
         if let destination = OffloadDestination(bookmark: bookmark) { return destination.name }
         return "\(OffloadDestination.savedName(in: bookmark) ?? "Drive") (not connected)"
+    }
+
+    private var copiesShareADrive: Bool {
+        guard let first = settings.offloadDestinationBookmark.flatMap({ OffloadDestination(bookmark: $0) }),
+              let second = settings.secondDestinationBookmark.flatMap({ OffloadDestination(bookmark: $0) }) else { return false }
+        return first.isOnSameDrive(as: second)
     }
 
     // MARK: - Screenshots folder

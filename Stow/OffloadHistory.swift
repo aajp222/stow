@@ -51,6 +51,8 @@ nonisolated struct CardMemory: Equatable, Sendable {
     /// By path on the card. Only files that haven't changed since, whose copies are
     /// there now.
     var known: [String: KnownCopy] = [:]
+    /// The same for copies on the second destination, which count on their own.
+    var onSecond: [String: KnownCopy] = [:]
     /// Drives that aren't connected and hold copies of some of the other files.
     var missingDrives: [String] = []
     /// The latest offload of this card.
@@ -58,7 +60,7 @@ nonisolated struct CardMemory: Equatable, Sendable {
 
     /// "Work SSD", or "Work SSD and Archive".
     var destinationNames: String {
-        Set(known.values.map(\.destinationName)).sorted().formatted(.list(type: .and))
+        Set(known.values.map(\.destinationName) + (onSecond.count == known.count ? onSecond.values.map(\.destinationName) : [])).sorted().formatted(.list(type: .and))
     }
 }
 
@@ -108,16 +110,17 @@ final class OffloadHistory {
     }
 
     /// What's already been copied off this card. Nil for a card Stow hasn't seen.
-    func memory(ofCard cardID: String?, _ inventory: CardInventory) async -> CardMemory? {
+    /// `second` is where second copies go, if anywhere.
+    func memory(ofCard cardID: String?, _ inventory: CardInventory, second: URL? = nil) async -> CardMemory? {
         guard let cardID else { return nil }
         let records = records.filter { $0.cardID == cardID }
         guard !records.isEmpty else { return nil }
-        return await Self.recall(records, inventory, in: folder)
+        return await Self.recall(records, inventory, second: second, in: folder)
     }
 
     /// Off the main thread, since it looks at every copy on what may be a slow drive.
     @concurrent
-    private nonisolated static func recall(_ records: [OffloadRecord], _ inventory: CardInventory, in folder: URL) async -> CardMemory {
+    private nonisolated static func recall(_ records: [OffloadRecord], _ inventory: CardInventory, second: URL?, in folder: URL) async -> CardMemory {
         var memory = CardMemory(latest: records.first)
         let onCard = Dictionary(inventory.files.map { ($0.path, $0) }) { first, _ in first }
         var onMissingDrive: [String: String] = [:]
@@ -125,7 +128,8 @@ final class OffloadHistory {
             guard let data = try? Data(contentsOf: filesURL(record.id, in: folder)),
                   let files = try? PropertyListDecoder().decode([RememberedFile].self, from: data) else { continue }
             let project = record.projectFolder
-            for file in files where memory.known[file.card.path] == nil {
+            let isSecond = if let project, let second { OffloadDestination(url: project).isInside(second) } else { false }
+            for file in files where (isSecond ? memory.onSecond : memory.known)[file.card.path] == nil {
                 // A camera reuses names after formatting, and uncompressed RAW files are
                 // all one size, so the time has to match too.
                 guard let now = onCard[file.card.path], isSame(now, file.card) else { continue }
@@ -136,9 +140,14 @@ final class OffloadHistory {
                 let copy = project.appending(path: file.path)
                 let values = try? copy.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
                 guard values?.isRegularFile == true, values?.fileSize.map(Int64.init) == file.card.size else { continue }
-                memory.known[file.card.path] = KnownCopy(
+                let known = KnownCopy(
                     url: copy, checksum: file.checksum, projectFolder: project, destinationName: record.destinationName
                 )
+                if isSecond {
+                    memory.onSecond[file.card.path] = known
+                } else {
+                    memory.known[file.card.path] = known
+                }
             }
         }
         let missing = onMissingDrive.filter { memory.known[$0.key] == nil }

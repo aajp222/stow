@@ -5,13 +5,21 @@ import SwiftUI
 /// the status card when it needs you or has finished.
 @Observable
 final class OffloadController {
-    /// The current offload, or the last one until its card is closed.
+    /// The copies being made: one for each destination.
+    private(set) var jobs: [OffloadJob] = []
+    /// The one that's running, or that needs you. Nil once its card is closed.
     private(set) var job: OffloadJob?
 
     /// Finds a card that's been put back in.
     @ObservationIgnored var findCard: (OffloadSource) -> URL? = { $0.url }
     /// Makes the bubble; the shelf has to be on screen for it to rise out of.
     @ObservationIgnored var makeProgress: () -> any JobProgress = { VideoProgressPanel() }
+
+    /// All of it has ended, or stopped for now.
+    @ObservationIgnored var onEnded: (OffloadJob) -> Void = { _ in }
+    /// Turned off in the unit tests.
+    @ObservationIgnored var showsStatus = true
+    @ObservationIgnored private var waiting: [OffloadJob] = []
 
     /// An offload ended, one way or another: remember it.
     @ObservationIgnored var onRecord: (OffloadJob) -> Void = { _ in }
@@ -25,17 +33,51 @@ final class OffloadController {
 
     var isCopying: Bool { job?.state == .copying }
 
-    func start(_ job: OffloadJob) {
-        guard !isCopying else { return }
+    /// Every file on the card is on every destination, and matches. Nothing else is
+    /// ever called safe.
+    var isComplete: Bool {
+        !jobs.isEmpty && jobs.allSatisfy(\.isComplete) && jobs.allSatisfy { Self.haveSameFiles($0, jobs[0]) }
+    }
+
+    /// Through all the copies, 0...1.
+    var fraction: Double {
+        jobs.isEmpty ? 0 : jobs.reduce(0) { $0 + $1.fraction } / Double(jobs.count)
+    }
+
+    var percent: Int {
+        // Only read `percent`, which changes far less often than `fraction`.
+        jobs.isEmpty ? 0 : jobs.reduce(0) { $0 + $1.percent } / jobs.count
+    }
+
+    /// "Copy 1 of 2", when there's more than one.
+    var copyText: String? {
+        guard jobs.count > 1, let index = jobs.firstIndex(where: { $0 === job }) else { return nil }
+        return "Copy \(index + 1) of \(jobs.count)"
+    }
+
+    /// Photos taken during the second copy would only be in that one.
+    private static func haveSameFiles(_ a: OffloadJob, _ b: OffloadJob) -> Bool {
+        guard a !== b else { return true }
+        guard a.files.count == b.files.count else { return false }
+        let other = Dictionary(b.files.map { ($0.path, $0) }) { first, _ in first }
+        return a.files.allSatisfy { file in other[file.path].map { OffloadHistory.isSame($0, file) } ?? false }
+    }
+
+    /// Makes each copy in turn, straight from the card.
+    func start(_ jobs: [OffloadJob]) {
+        guard !isCopying, let first = jobs.first else { return }
         panel.close()
-        self.job = job
+        self.jobs = jobs
+        job = first
         ejectProblem = nil
-        let source = job.source
-        if source.isCard {
-            job.locateSource = { [weak self] in self?.findCard(source) }
+        for job in jobs {
+            let source = job.source
+            if source.isCard {
+                job.locateSource = { [weak self] in self?.findCard(source) }
+            }
+            job.onProgress = { [weak self] in self?.showProgress() }
+            job.onStop = { [weak self] in self?.jobStopped() }
         }
-        job.onProgress = { [weak self] in self?.showProgress() }
-        job.onStop = { [weak self] in self?.jobStopped() }
         run()
     }
 
@@ -46,29 +88,67 @@ final class OffloadController {
         run()
     }
 
+    /// The second copy can't be made for now: finish with the first.
+    var canSkipSecond: Bool {
+        jobs.count > 1 && !isCopying && job === jobs.last && jobs.last?.isComplete == false
+    }
+
+    func skipSecond() {
+        guard canSkipSecond else { return }
+        jobs.removeLast()
+        job = jobs.first
+        panel.close()
+        run()
+    }
+
     private func run() {
-        guard let job else { return }
+        guard let name = job?.projectFolder.lastPathComponent else { return }
+        waiting = jobs.filter { !$0.isComplete }
+        // All copied already: just look the card over again.
+        if waiting.isEmpty { waiting = Array(jobs.prefix(1)) }
+
         let progress = makeProgress()
         self.progress = progress
         // Text rather than the file itself: asking for each photo's thumbnail would
         // have Quick Look reading the card at the same time.
-        progress.begin("Copying", ShelfItem(content: .text(job.projectFolder.lastPathComponent)), index: 0, count: 1)
-        progress.show { [weak job] in job?.stop() }
-        job.start()
+        progress.begin("Copying", ShelfItem(content: .text(name)), index: 0, count: 1)
+        progress.show { [weak self] in self?.job?.stop() }
+        runNext()
+    }
+
+    private func runNext() {
+        let next = waiting.removeFirst()
+        job = next
+        next.start()
     }
 
     private func showProgress() {
         guard let job, let progress else { return }
-        progress.update(progress: job.fraction)
-        progress.showDetail([job.countText, job.sizeText, job.remainingText()].compactMap { $0 })
+        progress.update(progress: fraction)
+        progress.showDetail([copyText, job.countText, job.sizeText, job.remainingText()].compactMap { $0 })
     }
 
     private func jobStopped() {
         guard let job else { return }
         onRecord(job)
+        // A bad file or two doesn't hold up the other copy. Anything that paused this
+        // one, or Stop, does.
+        if job.state == .finished {
+            if waiting.isEmpty, jobs.allSatisfy(\.isComplete), let behind = jobs.first(where: { !Self.haveSameFiles($0, job) }) {
+                waiting = [behind]
+            }
+            if !waiting.isEmpty {
+                runNext()
+                return
+            }
+            self.job = jobs.first { !$0.isComplete } ?? job
+        }
+        waiting = []
+
         let progress = self.progress
         self.progress = nil
-        if job.isComplete {
+        onEnded(job)
+        if isComplete {
             // The bubble's tick is only for this.
             Task {
                 await progress?.finish { [] }
@@ -84,16 +164,15 @@ final class OffloadController {
     }
 
     func showStatus() {
-        guard let job else { return }
+        guard let job, showsStatus else { return }
         panel.present(OffloadStatusView(
-            job: job,
             controller: self,
             onResume: { [weak self] in self?.resume() },
-            onStop: { [weak job] in job?.stop() },
+            onStop: { [weak self] in self?.job?.stop() },
             onResize: { [weak self] in self?.panel.fitToContent() },
             onClose: { [weak self] in self?.closeStatus() }
         ))
-        let text = OffloadStatusText(job)
+        let text = OffloadStatusText(job, in: self)
         NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
             .announcement: [text.title, text.status].joined(separator: ". "),
             .priority: NSAccessibilityPriorityLevel.high.rawValue,
@@ -104,22 +183,23 @@ final class OffloadController {
     /// again from the menu bar.
     private func closeStatus() {
         panel.close()
-        if job?.isComplete == true {
+        if isComplete {
             job = nil
+            jobs = []
         }
     }
 
     /// The card was taken out. "Safe to format" was about the card as it was, so it
     /// doesn't stay up to be believed later.
     func cardRemoved(_ card: OffloadSource) {
-        guard let job, job.isComplete, job.source === card else { return }
+        guard let job, isComplete, job.source === card else { return }
         closeStatus()
     }
 
     /// Only ever from the Eject button. Never forced: if something is using the card,
     /// say what.
     func eject() {
-        guard let job, job.isComplete, !isEjecting, let volume = findCard(job.source) else { return }
+        guard let job, isComplete, !isEjecting, let volume = findCard(job.source) else { return }
         isEjecting = true
         ejectProblem = nil
         Task {
@@ -149,10 +229,10 @@ final class OffloadController {
     var menuTitle: String? {
         guard let job else { return nil }
         return switch job.state {
-        case .copying: "Copying \(job.countText) (\(job.percent)%)…"
+        case .copying: "Copying \(job.countText) (\(percent)%)…"
         case .paused: "Offload Paused: \(job.countText) Copied…"
         case .stopped: "Offload Stopped: \(job.countText) Copied…"
-        case .finished: job.isComplete ? "Offload Finished: \(job.countText) Copied…" : "Offload Unfinished: \(job.countText) Copied…"
+        case .finished: isComplete ? "Offload Finished: \(job.countText) Copied…" : "Offload Unfinished: \(job.countText) Copied…"
         }
     }
 
@@ -180,28 +260,38 @@ struct OffloadStatusText: Equatable {
     /// Anything short of every file being safe.
     var isWarning: Bool
 
+    init(_ job: OffloadJob, in controller: OffloadController) {
+        self.init(job, copies: controller.jobs, isComplete: controller.isComplete)
+    }
+
     init(_ job: OffloadJob) {
+        self.init(job, copies: [job], isComplete: job.isComplete)
+    }
+
+    private init(_ job: OffloadJob, copies: [OffloadJob], isComplete: Bool) {
+        let isSecond = copies.count > 1 && job === copies.last
         let warning = job.source.isCard ? " Don't format." : ""
         title = "\(job.countText) copied"
         isWarning = true
         switch job.state {
         case .copying:
-            caption = "Copying to \(job.destinationName)"
+            caption = "\(isSecond ? "Second copy" : "Copying") to \(job.destinationName)"
             title = job.countText
             status = "Still copying.\(warning)"
         case .paused(let problem):
-            caption = "Paused"
+            caption = isSecond ? "Second copy paused" : "Paused"
             status = problem.message + warning
         case .stopped:
             caption = "Stopped"
             status = "You stopped the copy.\(warning)"
-        case .finished where job.isComplete:
-            caption = "\(job.countText) verified"
-            title = "\(job.source.isCard ? "Card" : "Folder") is all on \(job.destinationNames)"
+        case .finished where isComplete:
+            caption = "\(job.countText) verified\(copies.count > 1 ? " twice" : "")"
+            let places = copies.map(\.destinationNames).formatted(.list(type: .and))
+            title = "\(job.source.isCard ? "Card" : "Folder") is all on \(places)"
             status = job.source.isCard ? "Safe to format." : "Every copy matches the original."
             isWarning = false
         case .finished:
-            caption = "Not finished"
+            caption = isSecond ? "Second copy not finished" : "Not finished"
             let count = job.files.count - job.verified.count
             status = "\(count.formatted()) \(count == 1 ? "file" : "files") couldn't be copied.\(warning)"
         }
@@ -209,7 +299,6 @@ struct OffloadStatusText: Equatable {
 }
 
 struct OffloadStatusView: View {
-    let job: OffloadJob
     let controller: OffloadController
     let onResume: () -> Void
     let onStop: () -> Void
@@ -219,8 +308,14 @@ struct OffloadStatusView: View {
     static let width: CGFloat = 400
 
     var body: some View {
-        let text = OffloadStatusText(job)
-        VStack(alignment: .leading, spacing: 10) {
+        if let job = controller.job {
+            card(job)
+        }
+    }
+
+    private func card(_ job: OffloadJob) -> some View {
+        let text = OffloadStatusText(job, in: controller)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(text.caption)
@@ -265,8 +360,8 @@ struct OffloadStatusView: View {
                 .foregroundStyle(text.isWarning ? AnyShapeStyle(.orange) : AnyShapeStyle(.green))
                 .fixedSize(horizontal: false, vertical: true)
 
-            if job.isComplete {
-                Text("It's one copy, though. Keep a second one somewhere else too.")
+            if controller.isComplete {
+                Text(copiesNote)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -278,9 +373,9 @@ struct OffloadStatusView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if job.state != .copying, !job.failures.isEmpty {
-                failureList
+                failureList(job)
             }
-            buttons
+            buttons(job)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -289,7 +384,15 @@ struct OffloadStatusView: View {
         .onGeometryChange(for: CGSize.self, of: \.size) { _ in onResize() }
     }
 
-    private var failureList: some View {
+    private var copiesNote: String {
+        let folders = controller.jobs.map { OffloadDestination(url: $0.projectFolder) }
+        guard folders.count > 1 else { return "It's one copy, though. Keep a second one somewhere else too." }
+        return folders[0].isOnSameDrive(as: folders[1])
+            ? "Both copies are on the same drive, though. Keep one somewhere else too."
+            : "Two copies on two drives, both checked."
+    }
+
+    private func failureList(_ job: OffloadJob) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(job.failures) { failure in
@@ -310,20 +413,23 @@ struct OffloadStatusView: View {
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private var buttons: some View {
+    private func buttons(_ job: OffloadJob) -> some View {
         HStack {
             Spacer()
             if job.state == .copying {
                 Button("Stop", action: onStop)
             } else {
-                if job.isComplete {
-                    Button("Add to Shelf") { controller.onAddToShelf(job) }
+                if controller.canSkipSecond {
+                    Button("Skip Second Copy") { controller.skipSecond() }
+                }
+                if controller.isComplete {
+                    Button("Add to Shelf") { controller.onAddToShelf(controller.jobs.first ?? job) }
                         .help("Put the project's folders on the shelf as a stack")
                 }
                 Button("Open in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([job.projectFolder])
                 }
-                if job.isComplete {
+                if controller.isComplete {
                     if job.source.isCard {
                         Button("Eject Card") { controller.eject() }
                             .buttonStyle(.borderedProminent)

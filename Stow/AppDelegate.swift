@@ -105,13 +105,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.offload.cardRemoved(card)
         }
         cardWatcher.recall = { [weak self] card, inventory in
-            await self?.history.memory(ofCard: card.volumeID, inventory)
+            guard let self else { return nil }
+            let second = self.settings.secondDestinationBookmark.flatMap { OffloadDestination(bookmark: $0) }
+            return await self.history.memory(ofCard: card.volumeID, inventory, second: second?.url)
         }
-        offload.onRecord = { [weak self] job in self?.remember(job) }
+        offload.onRecord = { [weak self] job in self?.history.save(job.record, files: job.rememberedFiles) }
+        offload.onEnded = { [weak self] job in
+            // Count the card again, so its notice and Offload Card… know what's copied.
+            guard let self, self.cardWatcher.cards.contains(where: { $0 === job.source }) else { return }
+            job.source.read {}
+        }
         offload.onAddToShelf = { [weak self] job in self?.addToShelf(job) }
         cardNotice.onOffload = { [weak self] source in self?.startOffload(source) }
         offloadSetup.isBusy = { [weak self] in self?.offload.isCopying ?? false }
-        offloadSetup.onReady = { [weak self] job in self?.offload.start(job) }
+        offloadSetup.onReady = { [weak self] jobs in self?.offload.start(jobs) }
         offload.findCard = { [weak self] card in self?.cardWatcher.url(of: card) }
         offload.makeProgress = { [weak self] in
             if let bubble = self?.shelf.makeCaptionedBubble() { return bubble }
@@ -274,12 +281,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// While a card is being copied, the icon shows how far it's got; if the copy needs
     /// you, it shows that until it's sorted out.
     private func showOffload(on button: NSStatusBarButton) {
-        guard let job = offload.job, !job.isComplete else { return }
+        guard let job = offload.job, !offload.isComplete else { return }
         let isCopying = job.state == .copying
         button.image = NSImage(systemSymbolName: isCopying ? "tray.and.arrow.down.fill" : "exclamationmark.triangle.fill", accessibilityDescription: nil)
-        button.title = isCopying ? "\(job.percent)%" : ""
+        button.title = isCopying ? "\(offload.percent)%" : ""
         button.imagePosition = isCopying ? .imageLeading : .imageOnly
-        button.setAccessibilityLabel(isCopying ? "Stow, copying a card, \(job.percent) percent" : "Stow, a card isn't finished copying")
+        button.setAccessibilityLabel(isCopying ? "Stow, copying a card, \(offload.percent) percent" : "Stow, a card isn't finished copying")
     }
 
     // MARK: - Camera cards
@@ -302,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// there's nothing to offload, the notice says so.
     private func startOffload(_ source: OffloadSource) {
         // This card's copy is under way or unfinished: that's what to show.
-        if let job = offload.job, !job.isComplete, job.source === source || cardWatcher.isSameCard(job.source, source) {
+        if let job = offload.job, !offload.isComplete, job.source === source || cardWatcher.isSameCard(job.source, source) {
             cardNotice.close()
             offload.showStatus()
             return
@@ -327,29 +334,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// copied afresh into the last project.
     private func checkCopies(of source: OffloadSource, _ inventory: CardInventory, _ memory: CardMemory, _ latest: OffloadRecord, in folder: URL) {
         let template = settings.folderTemplate
-        let job = OffloadJob(
-            source: source,
-            files: inventory.files,
-            projectFolder: folder,
-            destinationName: latest.destinationName,
-            layout: OffloadLayout(
-                subfolders: template.subfolderPaths(client: latest.client, project: latest.project, date: latest.shootDate),
-                sortByType: settings.sortOffloadByType
-            ),
-            known: memory.known
+        let layout = OffloadLayout(
+            subfolders: template.subfolderPaths(client: latest.client, project: latest.project, date: latest.shootDate),
+            sortByType: settings.sortOffloadByType
         )
-        job.client = latest.client
-        job.project = latest.project
-        job.shootDate = latest.shootDate
-        offload.start(job)
-    }
-
-    /// Saves an offload to the history, then looks at the card again so its notice
-    /// and Offload Card… know what's been copied.
-    private func remember(_ job: OffloadJob) {
-        history.save(job.record, files: job.rememberedFiles)
-        if cardWatcher.cards.contains(where: { $0 === job.source }) {
-            job.source.read {}
+        func makeJob(_ folder: URL, _ name: String, _ known: [String: KnownCopy]) -> OffloadJob {
+            let job = OffloadJob(
+                source: source, files: inventory.files, projectFolder: folder, destinationName: name, layout: layout, known: known
+            )
+            job.client = latest.client
+            job.project = latest.project
+            job.shootDate = latest.shootDate
+            return job
+        }
+        let first = makeJob(folder, memory.known.values.first { $0.projectFolder == folder }?.destinationName ?? latest.destinationName, memory.known)
+        guard let second = settings.secondDestinationBookmark.flatMap({ OffloadDestination(bookmark: $0) }) else {
+            offload.start([first])
+            return
+        }
+        // The second copy is checked too, or made now if it hasn't been.
+        let path = template.projectPath(client: latest.client, project: latest.project, date: latest.shootDate)
+        Task {
+            do {
+                let folder = try await ProjectFolders.create(in: second.url, project: path, subfolders: layout.subfolders)
+                offload.start([first, makeJob(folder, second.name, memory.onSecond)])
+            } catch {
+                Dialog.showProblem("Couldn't make the second copy", details: error.localizedDescription)
+                offload.start([first])
+            }
         }
     }
 

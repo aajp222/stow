@@ -71,7 +71,7 @@ final class OffloadSetupController {
     private var model: OffloadSetupModel?
 
     var source: OffloadSource? { model?.source }
-    var onReady: (OffloadJob) -> Void = { _ in }
+    var onReady: ([OffloadJob]) -> Void = { _ in }
     var isBusy: () -> Bool = { false }
 
     init(settings: AppSettings) {
@@ -88,9 +88,9 @@ final class OffloadSetupController {
         let model = OffloadSetupModel(source: source, inventory: inventory, settings: settings)
         self.model = model
         model.isBusy = { [weak self] in self?.isBusy() ?? false }
-        model.onReady = { [weak self] job in
+        model.onReady = { [weak self] jobs in
             self?.close()
-            self?.onReady(job)
+            self?.onReady(jobs)
         }
         panel.present(OffloadSetupView(
             model: model,
@@ -116,6 +116,8 @@ final class OffloadSetupModel {
     let newFiles: [CardFile]
     private let settings: AppSettings
 
+    /// Make the second copy too, when there's somewhere for it to go.
+    var makesSecondCopy = true
     var client = ""
     var project = ""
     /// Changing it by hand stops the date read from the card from replacing it.
@@ -127,7 +129,7 @@ final class OffloadSetupModel {
     private(set) var failure: String?
 
     /// The folders are made: start copying into them.
-    @ObservationIgnored var onReady: (OffloadJob) -> Void = { _ in }
+    @ObservationIgnored var onReady: ([OffloadJob]) -> Void = { _ in }
     /// Another card is still being copied.
     @ObservationIgnored var isBusy: () -> Bool = { false }
 
@@ -164,6 +166,19 @@ final class OffloadSetupModel {
     var destination: OffloadDestination? {
         settings.offloadDestinationBookmark.flatMap { OffloadDestination(bookmark: $0) }
     }
+
+    /// The second destination, if it's connected.
+    var secondDestination: OffloadDestination? {
+        settings.secondDestinationBookmark.flatMap { OffloadDestination(bookmark: $0) }
+    }
+
+    /// Its name when it's set but not connected.
+    func missingSecondName(_ second: OffloadDestination?) -> String? {
+        guard second == nil, let bookmark = settings.secondDestinationBookmark else { return nil }
+        return OffloadDestination.savedName(in: bookmark) ?? "The second drive"
+    }
+
+    private var knownOnSecond: [String: KnownCopy] { source.memory?.onSecond ?? [:] }
 
     private var trimmedClient: String { FolderTemplate.safeName(client) }
     private var trimmedProject: String { FolderTemplate.safeName(project) }
@@ -234,6 +249,16 @@ final class OffloadSetupModel {
             let short = (needed - free).formatted(.byteCount(style: .file))
             return "“\(destination.name)” needs \(short) more free space for these files."
         }
+        if makesSecondCopy, let second = secondDestination {
+            if second.isInside(source.url) {
+                return "The second copy would go on the \(source.isCard ? "card" : "folder") you're offloading. Choose another place in Settings."
+            }
+            let needed = inventory.files.filter { knownOnSecond[$0.path] == nil }.reduce(0) { $0 + $1.size }
+            if let free = second.freeSpace, free < needed {
+                let short = (needed - free).formatted(.byteCount(style: .file))
+                return "“\(second.name)” needs \(short) more free space. Free some, or turn off the second copy."
+            }
+        }
         return nil
     }
 
@@ -283,22 +308,31 @@ final class OffloadSetupModel {
         isCreating = true
         let path = projectPath
         let layout = layout(client: trimmedClient, project: trimmedProject)
+        let second = makesSecondCopy ? secondDestination : nil
         Task {
             do {
-                let folder = try await ProjectFolders.create(in: destination.url, project: path, subfolders: layout.subfolders)
+                var places = [(destination, known)]
+                if let second, second.url.standardizedFileURL != destination.url.standardizedFileURL {
+                    places.append((second, knownOnSecond))
+                }
+                var jobs: [OffloadJob] = []
+                for (place, known) in places {
+                    let folder = try await ProjectFolders.create(in: place.url, project: path, subfolders: layout.subfolders)
+                    let job = OffloadJob(
+                        source: source,
+                        files: inventory.files,
+                        projectFolder: folder,
+                        destinationName: place.name,
+                        layout: layout,
+                        known: known
+                    )
+                    job.client = trimmedClient
+                    job.project = trimmedProject
+                    job.shootDate = date
+                    jobs.append(job)
+                }
                 settings.rememberClient(client)
-                let job = OffloadJob(
-                    source: source,
-                    files: inventory.files,
-                    projectFolder: folder,
-                    destinationName: destination.name,
-                    layout: layout,
-                    known: known
-                )
-                job.client = trimmedClient
-                job.project = trimmedProject
-                job.shootDate = date
-                onReady(job)
+                onReady(jobs)
             } catch {
                 failure = error.localizedDescription
             }
@@ -421,6 +455,7 @@ struct OffloadSetupView: View {
                         .controlSize(.small)
                 }
             }
+            secondCopyRow(destination)
         }
         .textFieldStyle(.roundedBorder)
         .labelsHidden()
@@ -447,6 +482,42 @@ struct OffloadSetupView: View {
             Button("Create and Copy") { model.create() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canCreate(destination: destination))
+        }
+    }
+
+    @ViewBuilder
+    private func secondCopyRow(_ destination: OffloadDestination?) -> some View {
+        let second = model.secondDestination
+        if let second {
+            GridRow {
+                label("Also to")
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Toggle("Also copy to \(second.name)", isOn: $model.makesSecondCopy)
+                        Text(second.name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let free = second.freeSpace {
+                            Text("\(free.formatted(.byteCount(style: .file))) free")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let destination, destination.isOnSameDrive(as: second) {
+                        Text("On the same drive as the first copy")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        } else if let missing = model.missingSecondName(second) {
+            GridRow {
+                label("Also to")
+                Text("“\(missing)” isn't connected, so this makes one copy.")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
