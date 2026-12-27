@@ -8,6 +8,9 @@
 	     doesn't need to ask about export compliance on every upload. -->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<!-- macOS shows this when it asks whether Stow may read a camera card. -->
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Stow counts the photos and videos on a camera card so it can help you copy them safely.</string>
 	<!-- The "stow:" URL scheme. The Share menu extension opens stow://inbox to
 	     launch Stow when something is shared while it isn't running. -->
 	<key>CFBundleURLTypes</key>

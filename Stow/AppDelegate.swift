@@ -33,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let screenshotWatcher = ScreenshotWatcher()
     private lazy var clipboardWatcher = ClipboardWatcher(viewModel: viewModel)
     private let shareInbox = ShareInbox()
+    private let cardWatcher = CardWatcher()
+    private lazy var cardNotice = CardNoticePanel()
+    private lazy var offloadSetup = OffloadSetupController(settings: settings)
     private var autosave: ShelfAutosave?
     private var hotKey: HotKey?
 
@@ -41,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var clearShelfItem: NSMenuItem?
     private var resetPositionItem: NSMenuItem?
     private var updateAvailableItem: NSMenuItem?
+    private var offloadCardItem: NSMenuItem?
 
     /// True when the app is only hosting the unit tests (StowTests), which exercise
     /// the pieces directly: then the menu bar item, shelf and watchers stay off.
@@ -82,6 +86,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeClipboardSetting()
         shareInbox.onItems = { [weak self] items in self?.stow(items) }
         shareInbox.start()
+
+        cardWatcher.onCardReady = { [weak self] card in self?.cardReady(card) }
+        cardWatcher.onCardRemoved = { [weak self] card in
+            if self?.cardNotice.source === card {
+                self?.cardNotice.close()
+            }
+            if self?.offloadSetup.source === card {
+                self?.offloadSetup.close()
+            }
+        }
+        cardNotice.onOffload = { [weak self] source in self?.startOffload(source) }
+        cardWatcher.start()
 
         // The keyboard shortcut (⌃⌥S unless you pick another in Settings) shows or
         // hides the shelf from anywhere. Shown this way, the shelf takes the keyboard,
@@ -167,6 +183,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let clear = makeItem("Clear Shelf", action: #selector(clearShelf))
         menu.addItem(clear)
         menu.addItem(.separator())
+        let offloadCard = makeItem("Offload Card…", action: #selector(offloadCard))
+        menu.addItem(offloadCard)
+        menu.addItem(makeItem("Offload from Folder…", action: #selector(offloadFromFolder)))
+        menu.addItem(.separator())
         menu.addItem(makeItem("Settings…", action: #selector(showSettings), keyEquivalent: ","))
         menu.addItem(makeItem("How to Use Stow", action: #selector(showWelcome)))
         let updatesItem = makeItem("Check for Updates…", action: #selector(checkForUpdates))
@@ -184,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clearShelfItem = clear
         resetPositionItem = resetPosition
         updateAvailableItem = updateAvailable
+        offloadCardItem = offloadCard
         observeStatusItem()
     }
 
@@ -214,6 +235,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: "Stow, \(count) items on the shelf"
         }
         button.setAccessibilityLabel(label)
+    }
+
+    // MARK: - Camera cards
+
+    /// A card has been counted. The notice may already be up for it (Offload Card…
+    /// was picked while it was counting); otherwise show one, if that's on. An empty
+    /// card has nothing to lose, so it doesn't interrupt.
+    private func cardReady(_ card: OffloadSource) {
+        if cardNotice.source === card {
+            cardNotice.contentChanged()
+            return
+        }
+        if case .ready(let inventory) = card.state, inventory.files.isEmpty { return }
+        if settings.promptOnCardInsert {
+            cardNotice.show(card)
+        }
+    }
+
+    /// Opens the project panel once the files have been counted. Until then, or if
+    /// there's nothing to offload, the notice says so.
+    private func startOffload(_ source: OffloadSource) {
+        if case .ready(let inventory) = source.state, !inventory.files.isEmpty {
+            cardNotice.close()
+            offloadSetup.show(source, inventory)
+        } else {
+            cardNotice.show(source)
+        }
+    }
+
+    /// Offload Card… is a plain command for one card, and a submenu to pick from when
+    /// several are plugged in.
+    private func updateOffloadCardItem() {
+        guard let item = offloadCardItem else { return }
+        let cards = cardWatcher.cards
+        item.isEnabled = !cards.isEmpty
+        item.representedObject = cards.first
+        guard cards.count > 1 else {
+            item.submenu = nil
+            return
+        }
+        let submenu = NSMenu()
+        for card in cards {
+            let choice = makeItem(card.name, action: #selector(offloadCard))
+            choice.representedObject = card
+            submenu.addItem(choice)
+        }
+        item.submenu = submenu
     }
 
     // MARK: - Keyboard shortcut
@@ -257,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         updateChecker.checkIfDue()
         resetPositionItem?.isEnabled = shelf.hasCustomPlacement
+        updateOffloadCardItem()
     }
 
     // MARK: - Actions
@@ -272,6 +341,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func clearShelf() {
         viewModel.clear()
+    }
+
+    @objc private func offloadCard(_ sender: NSMenuItem) {
+        guard let card = sender.representedObject as? OffloadSource else { return }
+        startOffload(card)
+    }
+
+    /// For anything Stow doesn't recognise as a card: pick the folder yourself.
+    @objc private func offloadFromFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the card or folder to offload from."
+        guard Dialog.run({ panel.runModal() }) == .OK, let folder = panel.url else { return }
+        let source = OffloadSource(url: folder, isCard: false)
+        cardNotice.show(source)
+        source.read { [weak self] in
+            // Unless the notice was closed, or another card's took its place.
+            if self?.cardNotice.source === source {
+                self?.startOffload(source)
+            }
+        }
     }
 
     @objc private func showSettings() {

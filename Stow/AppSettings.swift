@@ -56,6 +56,11 @@ final class AppSettings {
         static let stowScreenshots = "StowScreenshots"
         static let keepClipboardHistory = "KeepClipboardHistory"
         static let screenshotFolder = "ScreenshotFolderBookmark"
+        static let promptOnCardInsert = "PromptOnCardInsert"
+        static let offloadDestination = "OffloadDestinationBookmark"
+        static let offloadProjectTemplate = "OffloadProjectTemplate"
+        static let offloadSubfolders = "OffloadSubfolders"
+        static let recentClients = "RecentClients"
         static let checkForUpdates = "CheckForUpdates"
         static let lastUpdateCheck = "LastUpdateCheck"
         static let hasSeenWelcome = "HasSeenWelcome"
@@ -78,6 +83,7 @@ final class AppSettings {
             Key.showCountInMenuBar: true,
             Key.stowScreenshots: false,
             Key.keepClipboardHistory: false,
+            Key.promptOnCardInsert: true,
             Key.checkForUpdates: true,
             Key.hasSeenWelcome: false,
         ])
@@ -207,6 +213,72 @@ final class AppSettings {
                 defaults.set(newValue, forKey: Key.screenshotFolder)
             }
         }
+    }
+
+    // MARK: - Offload
+
+    /// Show a notice when a camera card is plugged in.
+    var promptOnCardInsert: Bool {
+        get {
+            access(keyPath: \.promptOnCardInsert)
+            return defaults.bool(forKey: Key.promptOnCardInsert)
+        }
+        set {
+            withMutation(keyPath: \.promptOnCardInsert) {
+                defaults.set(newValue, forKey: Key.promptOnCardInsert)
+            }
+        }
+    }
+
+    /// The drive or folder shoots are copied to, as a bookmark, so it's still found if
+    /// it's renamed or mounted somewhere else.
+    var offloadDestinationBookmark: Data? {
+        get {
+            access(keyPath: \.offloadDestinationBookmark)
+            return defaults.data(forKey: Key.offloadDestination)
+        }
+        set {
+            withMutation(keyPath: \.offloadDestinationBookmark) {
+                defaults.set(newValue, forKey: Key.offloadDestination)
+            }
+        }
+    }
+
+    /// The folders made for each shoot.
+    var folderTemplate: FolderTemplate {
+        get {
+            access(keyPath: \.folderTemplate)
+            return FolderTemplate(
+                project: defaults.string(forKey: Key.offloadProjectTemplate) ?? FolderTemplate.standard.project,
+                subfolders: defaults.string(forKey: Key.offloadSubfolders) ?? FolderTemplate.standard.subfolders
+            )
+        }
+        set {
+            withMutation(keyPath: \.folderTemplate) {
+                defaults.set(newValue.project, forKey: Key.offloadProjectTemplate)
+                defaults.set(newValue.subfolders, forKey: Key.offloadSubfolders)
+            }
+        }
+    }
+
+    /// Clients you've offloaded for, most recent first.
+    private(set) var recentClients: [String] {
+        get {
+            access(keyPath: \.recentClients)
+            return defaults.stringArray(forKey: Key.recentClients) ?? []
+        }
+        set {
+            withMutation(keyPath: \.recentClients) {
+                defaults.set(newValue, forKey: Key.recentClients)
+            }
+        }
+    }
+
+    func rememberClient(_ client: String) {
+        let client = client.trimmingCharacters(in: .whitespaces)
+        guard !client.isEmpty else { return }
+        let others = recentClients.filter { $0.localizedCaseInsensitiveCompare(client) != .orderedSame }
+        recentClients = Array(([client] + others).prefix(20))
     }
 
     // MARK: - Updates and welcome

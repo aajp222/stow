@@ -1,0 +1,459 @@
+import AppKit
+import SwiftUI
+
+/// A floating Liquid Glass card like the progress window, near the top of the screen.
+/// `takesKeyboard` lets you type in it, without making Stow the active app.
+final class GlassCardPanel: NSPanel {
+    private let takesKeyboard: Bool
+
+    init(width: CGFloat, takesKeyboard: Bool = false) {
+        self.takesKeyboard = takesKeyboard
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: 100),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isMovableByWindowBackground = true
+        animationBehavior = .utilityWindow
+    }
+
+    override var canBecomeKey: Bool { takesKeyboard }
+
+    /// Shows `view` at the top centre of the screen you're on, clear of the menu bar.
+    func present(_ view: some View) {
+        let glass = NSGlassEffectView()
+        glass.cornerRadius = 24
+        glass.contentView = FirstClickHostingView(rootView: view)
+        contentView = glass
+        fitToContent()
+        if let visible = (ShelfPanelController.screenWithMouse() ?? NSScreen.main)?.visibleFrame {
+            setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: visible.maxY - frame.height - 24))
+        }
+        orderFrontRegardless()
+        if takesKeyboard {
+            makeKey()
+        }
+    }
+
+    /// Fits the window to its contents, keeping the top edge where it is.
+    func fitToContent() {
+        guard let hosting = (contentView as? NSGlassEffectView)?.contentView else { return }
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+        guard size != frame.size else { return }
+        setFrame(NSRect(x: frame.minX, y: frame.maxY - size.height, width: size.width, height: size.height), display: true)
+        invalidateShadow()
+    }
+}
+
+/// The project panel: names the client and the shoot, shows where everything will go,
+/// and makes the folders.
+final class OffloadSetupController {
+    private let settings: AppSettings
+    private let panel = GlassCardPanel(width: OffloadSetupView.width, takesKeyboard: true)
+    private var model: OffloadSetupModel?
+
+    var source: OffloadSource? { model?.source }
+
+    init(settings: AppSettings) {
+        self.settings = settings
+    }
+
+    func show(_ source: OffloadSource, _ inventory: CardInventory) {
+        // Already open for this card: keep what's been typed.
+        if let model, model.source === source {
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            return
+        }
+        let model = OffloadSetupModel(source: source, inventory: inventory, settings: settings)
+        self.model = model
+        panel.present(OffloadSetupView(
+            model: model,
+            settings: settings,
+            onResize: { [weak self] in self?.panel.fitToContent() },
+            onClose: { [weak self] in self?.close() }
+        ))
+        model.readShootDate()
+    }
+
+    func close() {
+        model = nil
+        panel.close()
+    }
+}
+
+@Observable
+final class OffloadSetupModel {
+    let source: OffloadSource
+    let inventory: CardInventory
+    private let settings: AppSettings
+
+    var client = ""
+    var project = ""
+    /// Changing it by hand stops the date read from the card from replacing it.
+    var date = Date() {
+        didSet { hasChosenDate = true }
+    }
+    private(set) var shootDate: ShootDate?
+    private(set) var isCreating = false
+    private(set) var createdFolder: URL?
+    private(set) var failure: String?
+
+    @ObservationIgnored private var hasChosenDate = false
+
+    init(source: OffloadSource, inventory: CardInventory, settings: AppSettings) {
+        self.source = source
+        self.inventory = inventory
+        self.settings = settings
+    }
+
+    func readShootDate() {
+        Task { [weak self, url = source.url, inventory] in
+            guard let found = await ShootDate.read(from: url, inventory), let self else { return }
+            self.shootDate = found
+            if !self.hasChosenDate {
+                self.date = found.date
+                self.hasChosenDate = false
+            }
+        }
+    }
+
+    // MARK: - What it adds up to
+
+    var destination: OffloadDestination? {
+        settings.offloadDestinationBookmark.flatMap { OffloadDestination(bookmark: $0) }
+    }
+
+    private var trimmedClient: String { FolderTemplate.safeName(client) }
+    private var trimmedProject: String { FolderTemplate.safeName(project) }
+
+    var projectPath: [String] {
+        settings.folderTemplate.projectPath(client: trimmedClient, project: trimmedProject, date: date)
+    }
+
+    /// The preview, with stand-ins for what hasn't been typed yet.
+    func treeLines(destination: OffloadDestination?) -> [FolderTreeLine] {
+        let client = trimmedClient.isEmpty ? "Client" : trimmedClient
+        let project = trimmedProject.isEmpty ? "Shoot name" : trimmedProject
+        let template = settings.folderTemplate
+        return FolderTreeLine.lines(
+            destination: destination?.name ?? "Destination",
+            project: template.projectPath(client: client, project: project, date: date),
+            subfolders: template.subfolderPaths(client: client, project: project, date: date)
+        )
+    }
+
+    /// Recent clients that match what's typed so far, to fill in with a click.
+    var clientSuggestions: [String] {
+        Self.suggestions(for: client, from: settings.recentClients)
+    }
+
+    static func suggestions(for typed: String, from recent: [String]) -> [String] {
+        let typed = typed.trimmingCharacters(in: .whitespaces)
+        return Array(recent.filter {
+            $0 != typed && (typed.isEmpty || $0.localizedStandardContains(typed))
+        }.prefix(3))
+    }
+
+    /// Why the folders can't be made yet, when it's something to fix rather than a
+    /// field to fill in.
+    func problem(destination: OffloadDestination?) -> String? {
+        if let failure { return failure }
+        if let problem = settings.folderTemplate.problem {
+            return "The folder template in Settings needs fixing. \(problem)"
+        }
+        guard let destination else {
+            guard let bookmark = settings.offloadDestinationBookmark else { return nil }
+            let name = OffloadDestination.savedName(in: bookmark) ?? "The destination"
+            return "“\(name)” isn't connected. Plug it in, or choose another destination."
+        }
+        if destination.isInside(source.url) {
+            return "The destination is on the \(source.isCard ? "card" : "folder") you're offloading. Choose another one."
+        }
+        if let free = destination.freeSpace, free < inventory.totalSize {
+            let short = (inventory.totalSize - free).formatted(.byteCount(style: .file))
+            return "“\(destination.name)” needs \(short) more free space for these files."
+        }
+        return nil
+    }
+
+    func canCreate(destination: OffloadDestination?) -> Bool {
+        destination != nil && !isCreating && !trimmedClient.isEmpty && !trimmedProject.isEmpty
+            && problem(destination: destination) == nil
+    }
+
+    /// The same client and shoot offloaded before, or a folder made by hand.
+    func alreadyExists(destination: OffloadDestination?) -> Bool {
+        guard let destination, !trimmedClient.isEmpty, !trimmedProject.isEmpty else { return false }
+        let folder = projectPath.reduce(destination.url) { $0.appending(path: $1) }
+        return ProjectFolders.isFolder(folder) == true
+    }
+
+    // MARK: - Actions
+
+    func clearFailure() {
+        failure = nil
+    }
+
+    func chooseDestination() {
+        guard let folder = Self.pickDestination() else { return }
+        settings.offloadDestinationBookmark = folder
+        failure = nil
+    }
+
+    /// Asks for the destination and returns a bookmark to it.
+    static func pickDestination() -> Data? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the drive or folder your shoots are kept on."
+        guard Dialog.run({ panel.runModal() }) == .OK, let folder = panel.url else { return nil }
+        guard let bookmark = ScreenshotWatcher.bookmark(for: folder) else {
+            Dialog.showProblem("Couldn't use that folder", details: "Stow couldn't remember where “\(folder.lastPathComponent)” is. Choose another one.")
+            return nil
+        }
+        return bookmark
+    }
+
+    func create() {
+        guard let destination, canCreate(destination: destination) else { return }
+        isCreating = true
+        let path = projectPath
+        let subfolders = settings.folderTemplate.subfolderPaths(client: trimmedClient, project: trimmedProject, date: date)
+        Task {
+            do {
+                createdFolder = try await ProjectFolders.create(in: destination.url, project: path, subfolders: subfolders)
+                settings.rememberClient(client)
+            } catch {
+                failure = error.localizedDescription
+            }
+            isCreating = false
+        }
+    }
+}
+
+struct OffloadSetupView: View {
+    @Bindable var model: OffloadSetupModel
+    let settings: AppSettings
+    let onResize: () -> Void
+    let onClose: () -> Void
+
+    @FocusState private var focus: Field?
+
+    private enum Field { case client, project }
+
+    static let width: CGFloat = 420
+
+    var body: some View {
+        // Looked up once per update: it asks the disk.
+        let destination = model.destination
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if let folder = model.createdFolder {
+                created(folder)
+            } else {
+                form(destination)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(width: Self.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGSize.self, of: \.size) { _ in onResize() }
+        .onExitCommand(perform: onClose)
+        .onAppear { focus = .client }
+        .onChange(of: [model.client, model.project]) { model.clearFailure() }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(caption)
+                    .font(.caption.weight(.semibold))
+                    .textCase(.uppercase)
+                    .tracking(0.8)
+                    .foregroundStyle(.secondary)
+                Text(CardNoticeText(model.source).title)
+                    .font(.headline)
+                    .monospacedDigit()
+            }
+            Spacer()
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .background(.quaternary, in: Circle())
+            .help("Close")
+            .accessibilityLabel("Close")
+        }
+    }
+
+    private var caption: String {
+        let cameras = model.inventory.cameras.map(\.rawValue).joined(separator: " + ")
+        let thing = model.source.isCard ? "card" : "folder"
+        return cameras.isEmpty ? "Offload \(thing)" : "Offload \(cameras) \(thing)"
+    }
+
+    // MARK: - Before
+
+    @ViewBuilder
+    private func form(_ destination: OffloadDestination?) -> some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 8) {
+            GridRow {
+                label("Client")
+                VStack(alignment: .leading, spacing: 5) {
+                    TextField("Client", text: $model.client, prompt: Text("WPI Athletics"))
+                        .focused($focus, equals: .client)
+                        .onSubmit { focus = .project }
+                    if !model.clientSuggestions.isEmpty {
+                        suggestions
+                    }
+                }
+            }
+            GridRow {
+                label("Shoot")
+                TextField("Shoot", text: $model.project, prompt: Text("Football vs RPI"))
+                    .focused($focus, equals: .project)
+                    .onSubmit { model.create() }
+            }
+            GridRow {
+                label("Date")
+                HStack {
+                    DatePicker("Date", selection: $model.date, displayedComponents: .date)
+                        .labelsHidden()
+                    if let days = model.shootDate?.dayCount, days > 1 {
+                        Text("Files from \(days) days; this is the latest")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            GridRow {
+                label("Save to")
+                HStack {
+                    if let destination {
+                        Text(destination.name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let free = destination.freeSpace {
+                            Text("\(free.formatted(.byteCount(style: .file))) free")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button(destination == nil ? "Choose…" : "Change…") { model.chooseDestination() }
+                        .controlSize(.small)
+                }
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .labelsHidden()
+
+        tree(destination)
+
+        if let problem = model.problem(destination: destination) {
+            Label(problem, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if model.alreadyExists(destination: destination) {
+            Label("This project folder already exists. Stow will use it and leave what's in it alone.", systemImage: "info.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        HStack {
+            Spacer()
+            Button("Cancel", action: onClose)
+            Button("Create Folders") { model.create() }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canCreate(destination: destination))
+        }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .foregroundStyle(.secondary)
+            .gridColumnAlignment(.trailing)
+            .accessibilityHidden(true)
+    }
+
+    private var suggestions: some View {
+        HStack(spacing: 6) {
+            ForEach(model.clientSuggestions, id: \.self) { client in
+                Button {
+                    model.client = client
+                    focus = .project
+                } label: {
+                    Text(client)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.quaternary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Use “\(client)”")
+            }
+        }
+    }
+
+    private func tree(_ destination: OffloadDestination?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(model.treeLines(destination: destination).enumerated()), id: \.offset) { _, line in
+                HStack(spacing: 5) {
+                    Image(systemName: line.depth == 0 ? "externaldrive.fill" : "folder.fill")
+                        .foregroundStyle(line.depth == 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+                    Text(line.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .font(.caption)
+                .padding(.leading, CGFloat(line.depth) * 14)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Folders to create")
+    }
+
+    // MARK: - After
+
+    @ViewBuilder
+    private func created(_ folder: URL) -> some View {
+        Label("Folders ready in “\(folder.lastPathComponent)”", systemImage: "folder.fill.badge.plus")
+            .fixedSize(horizontal: false, vertical: true)
+        Label("None copied yet.\(model.source.isCard ? " Don't format." : "")", systemImage: "exclamationmark.triangle.fill")
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.orange)
+        HStack {
+            Spacer()
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([folder])
+            }
+            Button("Done", action: onClose)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+}

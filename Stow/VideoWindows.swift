@@ -182,7 +182,7 @@ final class VideoProgressPanel {
 
 /// The window never becomes key, so without this the first click on Cancel would
 /// only "wake" the window instead of pressing the button.
-private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }

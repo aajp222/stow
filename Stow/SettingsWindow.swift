@@ -154,6 +154,37 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Tell me when a camera card is plugged in", isOn: $settings.promptOnCardInsert)
+                LabeledContent("Copy shoots to") {
+                    HStack {
+                        Text(offloadDestinationName)
+                            .foregroundStyle(.secondary)
+                        Button("Change…") {
+                            if let bookmark = OffloadSetupModel.pickDestination() {
+                                settings.offloadDestinationBookmark = bookmark
+                            }
+                        }
+                    }
+                }
+                TextField("Project folder", text: $settings.folderTemplate.project)
+                TextField("Folders inside", text: $settings.folderTemplate.subfolders)
+                if let problem = settings.folderTemplate.problem {
+                    Text(problem)
+                        .foregroundStyle(.red)
+                }
+                if settings.folderTemplate != .standard {
+                    Button("Use the Standard Folders") {
+                        settings.folderTemplate = .standard
+                    }
+                    .buttonStyle(.link)
+                }
+            } header: {
+                Text("Offload")
+            } footer: {
+                Text("Stow recognises cards by the DCIM folder cameras make, and leaves other disks alone. The first time, macOS asks whether Stow may read removable disks: choose Allow. Offload Card… in the menu bar works either way.\n\nIn the folder names, {year}, {client}, {date} and {project} are filled in for each shoot. Use / for a folder in a folder, and commas between the folders inside.")
+            }
+
+            Section {
                 HStack(spacing: 12) {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
@@ -184,6 +215,12 @@ struct SettingsView: View {
         .formStyle(.grouped)
         // The form scrolls if the screen is too short for all of it.
         .frame(width: 460, height: 640)
+    }
+
+    private var offloadDestinationName: String {
+        guard let bookmark = settings.offloadDestinationBookmark else { return "Not chosen" }
+        if let destination = OffloadDestination(bookmark: bookmark) { return destination.name }
+        return "\(OffloadDestination.savedName(in: bookmark) ?? "Drive") (not connected)"
     }
 
     // MARK: - Screenshots folder
